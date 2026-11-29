@@ -1,0 +1,168 @@
+name: RX 7700S Windows preview
+
+on:
+  push:
+    tags: ['rx7700s-v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rx7700s-preview-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+      HORIZON_ELY_CLIENT_ID: ${{ vars.HORIZON_ELY_CLIENT_ID }}
+      HORIZON_MSA_CLIENT_ID: ${{ vars.HORIZON_MSA_CLIENT_ID }}
+      HORIZON_NO_AUDIO: '1'
+      HORIZON_NO_DISCORD: '1'
+      HORIZON_TELEMETRY_URL: 'off'
+      HORIZON_LAUNCHER_NO_SELF_UPDATE: '1'
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Validate version and isolate test data
+        id: version
+        run: |
+          $version = $env:GITHUB_REF_NAME -replace '^rx7700s-v', ''
+          if ($version -notmatch '^\d+\.\d+\.\d+-rx7700s\.\d+$') {
+            throw 'Use a tag such as rx7700s-v0.2.0-rx7700s.1'
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "HORIZON_VERSION=$version" >> $env:GITHUB_ENV
+          "HORIZON_LAUNCHER_VERSION=$version" >> $env:GITHUB_ENV
+          "HORIZON_LAUNCHER_TAG=elyhorizon-v$version" >> $env:GITHUB_ENV
+          $scratch = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString('N'))
+          foreach ($key in @('HORIZON_HOME', 'HORIZON_LAUNCHER_HOME', 'XDG_DATA_HOME', 'XDG_CONFIG_HOME',
+            'HORIZON_LAUNCHER_TRASH', 'HORIZON_LAUNCHER_CLIPBOARD', 'HORIZON_LAUNCHER_DESKTOP')) {
+            $dir = Join-Path $scratch $key
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+            "$key=$dir" >> $env:GITHUB_ENV
+          }
+      - name: Check public files and any configured Ely.by registration
+        run: |
+          python tools/check_public_tree.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:HORIZON_ELY_CLIENT_ID) {
+            python tools/check_ely_oauth.py
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rx7700s-preview-windows
+          workspaces: |
+            . -> target
+            launcher -> target
+      - name: Build Windows x64 launcher and client
+        run: |
+          cargo build --release --locked -p horizon-client --bin horizon-client
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --manifest-path launcher/Cargo.toml --release --locked --bin horizon-launcher
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify Windows imports and build installer
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          python tools/check_imports.py target/release/horizon-client.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/check_imports.py launcher/target/release/horizon-launcher.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = 'dist/Elyhorizon'
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item target/release/horizon-client.exe, launcher/target/release/horizon-launcher.exe $stage
+          Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, docs/elyby-account.md $stage
+          @'
+          Elyhorizon RX 7700S Preview for Windows x64
+
+          The installer has its own application entry and installation folder.
+          This package contains the launcher and performance-branch client.
+          Account sign-in depends on the public account configuration of this build.
+          The client can also be run directly with existing Horizon 26.3 resources:
+            horizon-client.exe --resources "C:\path\to\prepared\26.3"
+          Minecraft game data is prepared locally from your own installation.
+          '@ | Set-Content -Encoding utf8 "$stage/README.txt"
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          if (!(Test-Path $compiler)) { throw 'Inno Setup 6 compiler is missing' }
+          $payload = (Resolve-Path $stage).Path
+          $out = (Resolve-Path dist).Path
+          $numeric = ($env:VERSION -split '-')[0] + '.0'
+          & $compiler "/DAppVersion=$env:VERSION" "/DNumericVersion=$numeric" "/DPayloadDir=$payload" "/DBuildOutputDir=$out" '/DInstallerAppId={{E81A10B4-4189-417D-9291-B956F3B81822}' '/DInstallerAppName=Elyhorizon RX 7700S Preview' "/DInstallerProjectUrl=$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY" packaging/windows/elyhorizon.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test installation, launch commands and uninstall
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $installed = Join-Path $env:RUNNER_TEMP ('rx7700s-install-' + [guid]::NewGuid().ToString('N'))
+          $setup = (Resolve-Path "dist/Elyhorizon-$env:VERSION-windows-x64-setup.exe").Path
+          $process = Start-Process -FilePath $setup -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOICONS', '/TASKS=', "/DIR=`"$installed`"") -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Installer failed: $($process.ExitCode)" }
+          foreach ($name in @('horizon-client.exe', 'horizon-launcher.exe')) {
+            if ((Get-FileHash "dist/Elyhorizon/$name").Hash -ne (Get-FileHash (Join-Path $installed $name)).Hash) {
+              throw "Installed $name does not match the build"
+            }
+          }
+          python -c 'import pathlib, subprocess, sys; p = pathlib.Path(sys.argv[1]); subprocess.run([str(p / "horizon-launcher.exe"), "--version"], cwd=p, check=True, timeout=60); subprocess.run([str(p / "horizon-client.exe"), "--help"], cwd=p, check=True, timeout=60)' $installed
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:HORIZON_ELY_CLIENT_ID) {
+            python tools/check_launcher_package.py --launcher (Join-Path $installed 'horizon-launcher.exe') --client (Join-Path $installed 'horizon-client.exe') --client-id $env:HORIZON_ELY_CLIENT_ID
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $process = Start-Process -FilePath (Join-Path $installed 'unins000.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Uninstaller failed: $($process.ExitCode)" }
+          foreach ($name in @('horizon-client.exe', 'horizon-launcher.exe')) {
+            if (Test-Path (Join-Path $installed $name)) { throw "Uninstaller left $name behind" }
+          }
+      - name: Package direct client and checksums
+        run: |
+          Copy-Item dist/Elyhorizon/horizon-client.exe dist/horizon-client.exe
+          Get-ChildItem dist -Filter '*.exe' -File | Sort-Object Name | ForEach-Object {
+            "$((Get-FileHash $_.FullName).Hash.ToLowerInvariant())  $($_.Name)"
+          } | Set-Content -Encoding ascii dist/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rx7700s-windows-x64
+          path: |
+            dist/*.exe
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  publish:
+    needs: windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.windows.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rx7700s-windows-x64
+          path: dist
+      - name: Verify and publish Windows prerelease
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum --check SHA256SUMS)
+          cat > notes.md <<'NOTES'
+          Windows x64 performance preview of the RX 7700S branch. The installer includes the launcher and matching client in a separate program folder. A direct `horizon-client.exe` is available for use with prepared Horizon 26.3 resources.
+
+          The fork has no bundled sign-in configuration unless its maintainer sets the public provider IDs. A fresh account login may require that configuration. The installer contains no Minecraft game data.
+
+          GitHub Actions checks the installer, executable hashes, startup commands, and uninstaller. Laptop FPS and interactive sign-in are outside those checks.
+          NOTES
+          gh release create "$GITHUB_REF_NAME" dist/*.exe dist/SHA256SUMS --verify-tag --prerelease --latest=false --title "Elyhorizon $VERSION for Windows x64" --notes-file notes.md

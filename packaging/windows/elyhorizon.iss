@@ -8,6 +8,12 @@
 #ifndef InstallerAppId
   #define InstallerAppId "{{7DA81F8A-49B8-46B2-A651-2DEB33B761D2}"
 #endif
+#ifndef InstallerAppName
+  #define InstallerAppName "Elyhorizon"
+#endif
+#ifndef InstallerProjectUrl
+  #define InstallerProjectUrl "https://github.com/kkerneldev/Elyhorizon"
+#endif
 #ifndef PayloadDir
   #error PayloadDir must name the staged Elyhorizon folder
 #endif
@@ -17,14 +23,14 @@
 
 [Setup]
 AppId={#InstallerAppId}
-AppName=Elyhorizon
+AppName={#InstallerAppName}
 AppVersion={#AppVersion}
 AppPublisher=Elyhorizon
-AppPublisherURL=https://github.com/kkerneldev/Elyhorizon
-AppSupportURL=https://github.com/kkerneldev/Elyhorizon/issues
-AppUpdatesURL=https://github.com/kkerneldev/Elyhorizon/releases
-DefaultDirName={localappdata}\Programs\Elyhorizon
-DefaultGroupName=Elyhorizon
+AppPublisherURL={#InstallerProjectUrl}
+AppSupportURL={#InstallerProjectUrl}/issues
+AppUpdatesURL={#InstallerProjectUrl}/releases
+DefaultDirName={localappdata}\Programs\{#InstallerAppName}
+DefaultGroupName={#InstallerAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
@@ -57,8 +63,8 @@ Source: "{#PayloadDir}\elyby-account.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\README.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\Elyhorizon"; Filename: "{app}\horizon-launcher.exe"; WorkingDir: "{app}"
-Name: "{autodesktop}\Elyhorizon"; Filename: "{app}\horizon-launcher.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{autoprograms}\{#InstallerAppName}"; Filename: "{app}\horizon-launcher.exe"; WorkingDir: "{app}"
+Name: "{autodesktop}\{#InstallerAppName}"; Filename: "{app}\horizon-launcher.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\horizon-launcher.exe"; Description: "{cm:LaunchProgram,Elyhorizon}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\horizon-launcher.exe"; Description: "{cm:LaunchProgram,{#InstallerAppName}}"; Flags: nowait postinstall skipifsilent
