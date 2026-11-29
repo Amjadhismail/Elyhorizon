@@ -89,6 +89,25 @@ python3 tools/pacing_bench.py --compare main mybranch
 `--size 320x180` keeps a software renderer (Mesa's lavapipe on a machine with no GPU) from hiding the CPU side; there
 only the spans' CPU times mean anything.
 
+### Vulkan A/B on the RX 7700S
+
+Use the same game resources, display size, and power profile for both builds. Choose the laptop panel's native size
+in place of the example below. The benchmark defaults to uncapped FPS and VSync off. The scenario reports record the
+actual adapter, backend, present mode and requested frame latency, so check them before comparing runs.
+
+```sh
+python3 tools/pacing_bench.py --build target/fast --label rx7700s --distances 16,32 --size 1920x1200 --scenarios fly16,ocean,fly64,teleport --spike-ms 4 --graphics-setting graphicsApi=vulkan --graphics-setting presentMode=immediate
+```
+
+Repeat with a new `--label` for each build or setting, then compare labels using `--compare`. Use `--graphics-setting`
+to test `workers=6`, `presentMode=mailbox`, or `blockEntityCache=true`. Use `--env` to test one renderer option per run.
+
+- `HORIZON_VULKAN_FRAME_LATENCY=3` requests more frames in flight on Vulkan.
+- `HORIZON_COMPACT_INDIRECT=1` tries GPU compaction for a single vertex page on supported Vulkan drivers.
+- `HORIZON_VULKAN_SPLIT_SOLID=1` tries separate opaque and cutout passes.
+- `HORIZON_FLAT_DRAWS=1` tries the existing flat terrain draw path.
+- `HORIZON_SUBMIT_THREAD=1` tries threaded submission on platforms where it is off by default.
+
 ## Results
 
 Saved runs go to `benchmarks/perf/`; `--table` prints them as Markdown.

@@ -45,6 +45,7 @@ import math
 import os
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -313,6 +314,10 @@ def launch(args, distance, tag):
     game_dir = WORK / f"game-{args.label}-rd{distance}{tag}"
     shutil.rmtree(game_dir, ignore_errors=True)
     pb.write_options(game_dir, distance)
+    if args.graphics_setting:
+        (game_dir / "horizon-graphics.txt").write_text(
+            "".join(f"{key}:{value}\n" for key, value in args.graphics_setting), encoding="utf-8"
+        )
     if args.max_fps:
         options = game_dir / "options.txt"
         text = options.read_text()
@@ -325,9 +330,10 @@ def launch(args, distance, tag):
         if "enableVsync:false\n" not in text:
             raise RuntimeError("perf_bench's options no longer set enableVsync:false")
         options.write_text(text.replace("enableVsync:false\n", "enableVsync:true\n"))
-    sock = Path("/tmp") / f"horizon-pacing-{os.getpid()}{tag}.sock"
+    endpoint = pb.control_path()
+    sock = endpoint.with_name(f"{endpoint.stem}-pacing{tag}{endpoint.suffix}")
     sock.unlink(missing_ok=True)
-    client = Path(args.build).resolve() / "horizon-client"
+    client = Path(args.build).resolve() / ("horizon-client.exe" if sys.platform == "win32" else "horizon-client")
     command = [str(client), "--resources", str(Path(args.resources).resolve()), "--control-socket", str(sock),
                "--no-pause", "--weather", "clear", "--time", "6000"]
     if args.size:
@@ -361,7 +367,7 @@ def dedicated_server(args, distance, directory):
     (directory / "server.properties").write_text("".join(f"{k}={v}\n" for k, v in properties.items()),
                                                  encoding="iso-8859-1")
     (directory / "eula.txt").write_text("eula=true\n")
-    binary = Path(args.build).resolve() / "horizon-client"
+    binary = Path(args.build).resolve() / ("horizon-client.exe" if sys.platform == "win32" else "horizon-client")
     server = Server([binary, "--resources", Path(args.resources).resolve(), "--dedicated", "--nogui"],
                     directory, "server")
     server.wait_for(r"Done \(", 900)
@@ -398,12 +404,13 @@ def play(args, distance, names, result):
             spikes.sort(key=lambda line: -spike_ms(line))
             entry = stats(frames)
             entry["cpu"] = stats(cpu)
+            entry["renderer"] = control("status").get("renderer")
             entry["slowest_spans"] = spikes[:12]
             entry["spike_lines"] = len(spikes)
             entry["frame_ms"] = [round(v, 2) for v in frames]
             result["scenarios"][name] = entry
             print(f"rd{distance} {name}: " + ", ".join(f"{k} {v}" for k, v in entry.items()
-                                                     if k not in ("cpu", "slowest_spans", "frame_ms")), flush=True)
+                                                     if k not in ("cpu", "renderer", "slowest_spans", "frame_ms")), flush=True)
     finally:
         try:
             control("quit", timeout=60)
@@ -460,6 +467,13 @@ def compare(labels):
                 print(f"| {label} | {len(entries)} | " + " | ".join(cells) + " |")
 
 
+def graphics_setting(setting):
+    key, equals, value = setting.partition("=")
+    if not equals or not key.isalnum() or "\n" in value or "\r" in value:
+        raise argparse.ArgumentTypeError("expected KEY=VALUE for horizon-graphics.txt")
+    return key, value
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--label", default="horizon")
@@ -477,6 +491,8 @@ def main():
     parser.add_argument("--size", help="window size WxH (default the game's 1280x720); a small one keeps a software "
                         "renderer (lavapipe) from hiding the CPU side")
     parser.add_argument("--env", action="append", default=[], help="KEY=VALUE for the game")
+    parser.add_argument("--graphics-setting", type=graphics_setting, action="append", default=[],
+                        help="KEY=VALUE in horizon-graphics.txt, e.g. workers=6 or presentMode=immediate")
     parser.add_argument("--run", type=int, default=0, help="run number, kept in the file name")
     parser.add_argument("--compare", nargs="+", metavar="LABEL")
     args = parser.parse_args()
