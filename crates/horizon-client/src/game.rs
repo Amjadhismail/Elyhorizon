@@ -429,15 +429,12 @@ use winit::{
     window::{CursorGrabMode, Window, WindowId},
 };
 
-/// The time a frame spends uploading chunk meshes when the player set no
-/// Chunk Updates or Upload Budget: a burst past it waits for the next frames.
-const AUTO_UPLOAD_TIME: Duration = Duration::from_millis(2);
-/// `AUTO_UPLOAD_TIME` while the view's terrain is still arriving (a world's
-/// open, a teleport): the meshes waiting then are the view itself, not edits
-/// to it, so a frame gives them more of its time to fill the view sooner.
-const AUTO_UPLOAD_TIME_ARRIVING: Duration = Duration::from_millis(6);
-/// A frame's finished meshes up to this many upload at once, unqueued.
-const AUTO_UPLOADS_AT_ONCE: usize = 8;
+/// Automatic near-terrain upload limits while gameplay is visible. The byte
+/// limit also keeps fast CPU staging from handing the GPU a burst of copies.
+const AUTO_UPLOAD_TIME: Duration = Duration::from_millis(1);
+const AUTO_UPLOAD_BYTES: u64 = 4 << 20;
+/// Fill the first view faster while the level loading screen covers it.
+const AUTO_UPLOAD_TIME_LOADING: Duration = Duration::from_millis(6);
 
 #[derive(Clone)]
 struct Options {
@@ -16395,85 +16392,80 @@ impl Game<'_> {
         let has = |column: (i32, i32)| self.world.chunks.contains_key(&column);
         let now = Instant::now();
         let arriving = self.view_arrival.arriving(view, now, has) || self.remote_backlog() > 0;
+        let loading_screen = self.player.is_none()
+            || self
+                .remote
+                .as_ref()
+                .is_some_and(|r| r.level_load.is_active());
         if let Some(renderer) = self.renderer.as_mut() {
             let g = &self.settings.horizon;
-            let budgeted = g.chunk_updates > 0 || g.upload_budget_kib > 0;
-            // The meshes, once copied, are freed by a worker (`Streaming::free`).
-            if !budgeted && self.pending_uploads.is_empty() && uploads.len() <= AUTO_UPLOADS_AT_ONCE
-            {
+            if !uploads.is_empty() || !self.pending_uploads.is_empty() {
                 horizon_client::spans::time("upload", || {
-                    for (key, mesh) in &uploads {
-                        renderer.upload(*key, mesh);
-                    }
-                });
-                self.streaming.free(uploads);
-            } else {
-                // Horizon's chunk-update and upload budgets: the nearest
-                // sections go first, the rest wait for later frames; a newer
-                // mesh of a waiting section replaces it, and sections of
-                // chunks no longer loaded are dropped.
-                let pending = &mut self.pending_uploads;
-                let fresh: horizon_client::fast_hash::FxHashSet<(i32, i32, i32)> =
-                    uploads.iter().map(|(k, _)| *k).collect();
-                let chunks = &self.world.chunks;
-                let loaded = |k: &(i32, i32, i32)| chunks.contains_key(&(k.0, k.2));
-                let mut spent: Vec<_> = pending
-                    .extract_if(.., |(k, _)| fresh.contains(k) || !loaded(k))
-                    .collect();
-                let retained = pending.len();
-                for upload in uploads {
-                    if loaded(&upload.0) {
-                        pending.push(upload);
+                    // A newer mesh replaces a waiting one; unloaded columns are dropped.
+                    let pending = &mut self.pending_uploads;
+                    let chunks = &self.world.chunks;
+                    let loaded = |k: &(i32, i32, i32)| chunks.contains_key(&(k.0, k.2));
+                    let mut spent: Vec<_> = if pending.is_empty() {
+                        Vec::new()
                     } else {
-                        spent.push(upload);
+                        let fresh: horizon_client::fast_hash::FxHashSet<_> =
+                            uploads.iter().map(|(key, _)| *key).collect();
+                        pending
+                            .extract_if(.., |(key, _)| fresh.contains(key) || !loaded(key))
+                            .collect()
+                    };
+                    let retained = pending.len();
+                    for upload in uploads {
+                        if loaded(&upload.0) {
+                            pending.push(upload);
+                        } else {
+                            spent.push(upload);
+                        }
                     }
-                }
-                let centre = self.streaming.center;
-                // Removing entries and popping the nearest preserve the queue's order.
-                if pending.len() > retained || self.pending_upload_center != centre {
-                    pending.sort_unstable_by_key(|((x, _, z), _)| {
-                        std::cmp::Reverse((x - centre.0).pow(2) + (z - centre.1).pow(2))
-                    });
-                    self.pending_upload_center = centre;
-                }
-                let (limit, budget) = if budgeted {
-                    (
-                        g.chunk_updates as usize,
-                        u64::from(g.upload_budget_kib) * 1024,
-                    )
-                } else {
-                    (0, 0)
-                };
-                let (mut count, mut bytes) = (0, 0u64);
-                // Without the player's budgets, uploads stop once they took
-                // AUTO_UPLOAD_TIME of this frame (at least one goes): a burst of
-                // finished meshes spreads over frames, nearest first.
-                let auto = !budgeted;
-                let auto_time = if arriving {
-                    AUTO_UPLOAD_TIME_ARRIVING
-                } else {
-                    AUTO_UPLOAD_TIME
-                };
-                let started = Instant::now();
-                while let Some((_, mesh)) = pending.last() {
-                    if auto && count > 0 && started.elapsed() >= auto_time {
-                        break;
+                    let centre = self.streaming.center;
+                    // Removing entries and popping the nearest preserve the queue's order.
+                    if pending.len() > retained || self.pending_upload_center != centre {
+                        pending.sort_unstable_by_key(|((x, _, z), _)| {
+                            std::cmp::Reverse((x - centre.0).pow(2) + (z - centre.1).pow(2))
+                        });
+                        self.pending_upload_center = centre;
                     }
-                    let size = ((mesh.solid.len() + mesh.translucent.len())
-                        * std::mem::size_of::<horizon_client::mesher::TerrainVertex>())
-                        as u64;
-                    if (limit > 0 && count >= limit)
-                        || (budget > 0 && bytes > 0 && bytes + size > budget)
-                    {
-                        break;
+                    let limit = g.chunk_updates as usize;
+                    let manual_bytes = u64::from(g.upload_budget_kib) * 1024;
+                    let auto = limit == 0 && manual_bytes == 0;
+                    let budget = if auto && !loading_screen {
+                        AUTO_UPLOAD_BYTES
+                    } else {
+                        manual_bytes
+                    };
+                    let auto_time = if loading_screen {
+                        AUTO_UPLOAD_TIME_LOADING
+                    } else {
+                        AUTO_UPLOAD_TIME
+                    };
+                    let started = Instant::now();
+                    let (mut count, mut bytes) = (0, 0u64);
+                    while let Some((_, mesh)) = pending.last() {
+                        if auto && count > 0 && started.elapsed() >= auto_time {
+                            break;
+                        }
+                        let size = ((mesh.solid.len() + mesh.translucent.len())
+                            * std::mem::size_of::<horizon_client::mesher::TerrainVertex>())
+                            as u64;
+                        if (limit > 0 && count >= limit)
+                            || (budget > 0 && bytes > 0 && bytes + size > budget)
+                        {
+                            break;
+                        }
+                        let (key, mesh) = pending.pop().expect("checked above");
+                        renderer.upload(key, &mesh);
+                        spent.push((key, mesh));
+                        count += 1;
+                        bytes += size;
                     }
-                    let (key, mesh) = pending.pop().expect("checked above");
-                    renderer.upload(key, &mesh);
-                    spent.push((key, mesh));
-                    count += 1;
-                    bytes += size;
-                }
-                self.streaming.free(spent);
+                    // Free the meshes on a worker after their data is copied.
+                    self.streaming.free(spent);
+                });
             }
             renderer.remove_columns(unloaded.iter().map(|c| (c.x, c.z)));
             // Meshes in the works are the view's terrain while it is new, then edits'.
