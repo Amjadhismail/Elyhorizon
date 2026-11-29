@@ -3059,12 +3059,14 @@ impl Launcher {
                 .when(backend::bundled_game_tag() == Some(tag.as_str()), |row| {
                     row.child(prepare)
                 })
-                .child(microsoft::sign_in_button("prepare-sign-in", &t).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        this.sign_in_to_play();
-                        cx.notify();
-                    },
-                ))),
+                .child(
+                    microsoft::sign_in_button("prepare-sign-in", &t).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.sign_in_to_play();
+                            cx.notify();
+                        },
+                    )),
+                ),
             None => div().child(prepare),
         };
         let owner = self.owner == Some(true);

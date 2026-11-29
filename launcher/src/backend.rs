@@ -374,7 +374,7 @@ fn bundled_release(tag: &str) -> Result<Release, String> {
         .filter(|file| file.is_file())
         .ok_or_else(bundle_error)?
         .len();
-    let url = url::Url::from_file_path(plain(&client)).map_err(|_| bundle_error())?;
+    let url = url::Url::from_file_path(plain(client)).map_err(|_| bundle_error())?;
     Ok(Release {
         tag: tag.to_string(),
         name: crate::i18n::tr("Elyhorizon RX 7700S Preview").to_string(),
@@ -2252,12 +2252,13 @@ pub fn client_command(tag: &str) -> Command {
 /// show Horizon's name and icon (game_app.rs); the bare binary elsewhere, or if that fails.
 fn client_program(tag: &str) -> PathBuf {
     let dir = version_dir(tag);
-    if bundled_game_tag().is_none()
-        && let Some(bundled) = std::env::current_exe()
+    if bundled_game_tag().is_none() {
+        if let Some(bundled) = std::env::current_exe()
             .ok()
             .and_then(|exe| bundled_client(tag, &dir, exe.parent()?))
-    {
-        return bundled;
+        {
+            return bundled;
+        }
     }
     #[cfg(target_os = "macos")]
     match crate::game_app::ensure(&dir) {
