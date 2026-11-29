@@ -44,6 +44,7 @@ jobs:
           "HORIZON_VERSION=$version" >> $env:GITHUB_ENV
           "HORIZON_LAUNCHER_VERSION=$version" >> $env:GITHUB_ENV
           "HORIZON_LAUNCHER_TAG=elyhorizon-v$version" >> $env:GITHUB_ENV
+          "HORIZON_BUNDLED_GAME_TAG=v$version" >> $env:GITHUB_ENV
           $scratch = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString('N'))
           foreach ($key in @('HORIZON_HOME', 'HORIZON_LAUNCHER_HOME', 'XDG_DATA_HOME', 'XDG_CONFIG_HOME',
             'HORIZON_LAUNCHER_TRASH', 'HORIZON_LAUNCHER_CLIPBOARD', 'HORIZON_LAUNCHER_DESKTOP')) {
@@ -67,7 +68,7 @@ jobs:
             launcher -> target
       - name: Build Windows x64 launcher and client
         run: |
-          cargo build --release --locked -p horizon-client --bin horizon-client
+          cargo build --release --locked -p horizon-client --bin horizon-client -p horizon-prepare --bin horizon-prepare
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --manifest-path launcher/Cargo.toml --release --locked --bin horizon-launcher
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -77,28 +78,40 @@ jobs:
         run: |
           python tools/check_imports.py target/release/horizon-client.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/check_imports.py target/release/horizon-prepare.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/check_imports.py launcher/target/release/horizon-launcher.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $stage = 'dist/Elyhorizon'
           New-Item -ItemType Directory -Path $stage -Force | Out-Null
           Copy-Item target/release/horizon-client.exe, launcher/target/release/horizon-launcher.exe $stage
           Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, docs/elyby-account.md $stage
+          $files = Join-Path $stage 'game-files'
+          New-Item -ItemType Directory -Path $files -Force | Out-Null
+          $sourceArchive = Join-Path $env:RUNNER_TEMP 'bundled-game-files.tar'
+          git archive --format=tar --output=$sourceArchive HEAD -- research-lock.json crates/horizon-prepare mods/horizon/src/test/java
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          tar -xf $sourceArchive -C $files
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item target/release/horizon-prepare.exe $files
           @'
           Elyhorizon RX 7700S Preview for Windows x64
 
           The installer has its own application entry and installation folder.
-          This package contains the launcher and performance-branch client.
-          Account sign-in depends on the public account configuration of this build.
+          The launcher installs the bundled version locally. If automatic installation
+          is off, select it under Versions and click Install.
+          Use Prepare to reuse a local Minecraft 26.3 installation. A signed-in account
+          can also download missing Minecraft files from the official Mojang servers.
+          Account sign-in depends on the public provider IDs configured for this build.
           The client can also be run directly with existing Horizon 26.3 resources:
             horizon-client.exe --resources "C:\path\to\prepared\26.3"
-          Minecraft game data is prepared locally from your own installation.
           '@ | Set-Content -Encoding utf8 "$stage/README.txt"
           $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
           if (!(Test-Path $compiler)) { throw 'Inno Setup 6 compiler is missing' }
           $payload = (Resolve-Path $stage).Path
           $out = (Resolve-Path dist).Path
           $numeric = ($env:VERSION -split '-')[0] + '.0'
-          & $compiler "/DAppVersion=$env:VERSION" "/DNumericVersion=$numeric" "/DPayloadDir=$payload" "/DBuildOutputDir=$out" '/DInstallerAppId={{E81A10B4-4189-417D-9291-B956F3B81822}' '/DInstallerAppName=Elyhorizon RX 7700S Preview' "/DInstallerProjectUrl=$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY" packaging/windows/elyhorizon.iss
+          & $compiler "/DAppVersion=$env:VERSION" "/DNumericVersion=$numeric" "/DPayloadDir=$payload" "/DBuildOutputDir=$out" '/DInstallerAppId={{E81A10B4-4189-417D-9291-B956F3B81822}' '/DInstallerAppName=Elyhorizon RX 7700S Preview' "/DInstallerProjectUrl=$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY" /DBundledGameFiles=1 packaging/windows/elyhorizon.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test installation, launch commands and uninstall
         env:
@@ -114,6 +127,42 @@ jobs:
             }
           }
           python -c 'import pathlib, subprocess, sys; p = pathlib.Path(sys.argv[1]); subprocess.run([str(p / "horizon-launcher.exe"), "--version"], cwd=p, check=True, timeout=60); subprocess.run([str(p / "horizon-client.exe"), "--help"], cwd=p, check=True, timeout=60)' $installed
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          @'
+          import hashlib, json, os, pathlib, subprocess, sys
+
+          root = pathlib.Path(sys.argv[1])
+          tag = os.environ["HORIZON_BUNDLED_GAME_TAG"]
+          blocked = "http://127.0.0.1:1"
+          env = dict(os.environ, HTTP_PROXY=blocked, HTTPS_PROXY=blocked, NO_PROXY="")
+
+          def launcher(*args):
+              return json.loads(subprocess.check_output(
+                  [root / "horizon-launcher.exe", "--json", *args],
+                  cwd=root, env=env, text=True, timeout=90,
+              ))
+
+          releases = launcher("versions")
+          assert [(r["tag"], r["available_here"], r["installed"]) for r in releases] == [(tag, True, False)]
+          for _ in range(2):
+              assert launcher("install", "latest")["installed"] == tag
+          assert launcher("versions", "--installed") == {"installed": [tag], "selected": tag}
+
+          version = pathlib.Path(env["HORIZON_LAUNCHER_HOME"], "versions", tag)
+          assert (version / ".installed").is_file()
+          assert not (version / ".local").exists()
+          assert (version / "mods/horizon/src/test/java/dev/horizonlab/parity/VanillaHeightmapOracle.java").is_file()
+
+          def digest(path):
+              with path.open("rb") as stream:
+                  return hashlib.file_digest(stream, "sha256").digest()
+
+          for name in ("horizon-client.exe", "horizon-prepare.exe", "research-lock.json"):
+              source = root / name if name == "horizon-client.exe" else root / "game-files" / name
+              assert digest(source) == digest(version / name), name
+          help_text = subprocess.check_output([version / "horizon-prepare.exe", "--help"], text=True, timeout=60)
+          assert "--minecraft-dir" in help_text
+          '@ | python - $installed
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($env:HORIZON_ELY_CLIENT_ID) {
             python tools/check_launcher_package.py --launcher (Join-Path $installed 'horizon-launcher.exe') --client (Join-Path $installed 'horizon-client.exe') --client-id $env:HORIZON_ELY_CLIENT_ID
@@ -159,10 +208,12 @@ jobs:
           set -euo pipefail
           (cd dist && sha256sum --check SHA256SUMS)
           cat > notes.md <<'NOTES'
-          Windows x64 performance preview of the RX 7700S branch. The installer includes the launcher and matching client in a separate program folder. A direct `horizon-client.exe` is available for use with prepared Horizon 26.3 resources.
+          Windows x64 performance preview of the RX 7700S branch. The installer includes the launcher, matching client, and preparation tools. The launcher installs its bundled version without the upstream Horizon GitHub release feed. If automatic installation is off, open **Versions** and install the local release.
+
+          **Prepare** uses a compatible local Minecraft 26.3 installation. With a configured and authorized account, the launcher can also fetch missing Minecraft files from Mojang’s official servers. A direct `horizon-client.exe` is available for use with prepared Horizon 26.3 resources.
 
           The fork has no bundled sign-in configuration unless its maintainer sets the public provider IDs. A fresh account login may require that configuration. The installer contains no Minecraft game data.
 
-          GitHub Actions checks the installer, executable hashes, startup commands, and uninstaller. Laptop FPS and interactive sign-in are outside those checks.
+          GitHub Actions checks the installer, executable hashes, local version installation with network access blocked, startup commands, and uninstaller. Laptop FPS and interactive sign-in are outside those checks.
           NOTES
           gh release create "$GITHUB_REF_NAME" dist/*.exe dist/SHA256SUMS --verify-tag --prerelease --latest=false --title "Elyhorizon $VERSION for Windows x64" --notes-file notes.md

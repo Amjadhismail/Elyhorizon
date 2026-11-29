@@ -61,6 +61,9 @@ Source: "{#PayloadDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\elyby-account.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\README.txt"; DestDir: "{app}"; Flags: ignoreversion
+#ifdef BundledGameFiles
+Source: "{#PayloadDir}\game-files\*"; DestDir: "{app}\game-files"; Flags: ignoreversion recursesubdirs
+#endif
 
 [Icons]
 Name: "{autoprograms}\{#InstallerAppName}"; Filename: "{app}\horizon-launcher.exe"; WorkingDir: "{app}"

@@ -2989,6 +2989,10 @@ impl Launcher {
                 "Not prepared. Horizon can download Minecraft {version} from Mojang for your account, or use your own install.",
                 &[("version", &version)],
             ),
+            Some(false) if backend::bundled_game_tag() == Some(tag.as_str()) => trf(
+                "Prepare Minecraft {version} from your local installation, or sign in to download game files.",
+                &[("version", &version)],
+            ),
             Some(false) => trf(
                 "Not prepared. Sign in with the Microsoft account that owns Minecraft {version} first.",
                 &[("version", &version)],
@@ -3049,12 +3053,18 @@ impl Launcher {
                         cx.notify();
                     })),
                 ),
-            Some(false) => div().child(microsoft::sign_in_button("prepare-sign-in", &t).on_click(
-                cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.sign_in_to_play();
-                    cx.notify();
-                }),
-            )),
+            Some(false) => div()
+                .flex()
+                .gap(px(8.))
+                .when(backend::bundled_game_tag() == Some(tag.as_str()), |row| {
+                    row.child(prepare)
+                })
+                .child(microsoft::sign_in_button("prepare-sign-in", &t).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.sign_in_to_play();
+                        cx.notify();
+                    },
+                ))),
             None => div().child(prepare),
         };
         let owner = self.owner == Some(true);

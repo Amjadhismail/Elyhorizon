@@ -342,11 +342,49 @@ fn is_launcher_tag(tag: &str) -> bool {
     launcher_version(tag).is_some()
 }
 
-/// Published Horizon builds, newest first: the current Nightly (the only build Horizon ships since
-/// 2026-10-28, docs/release-flow.md), the last week's Nightlies, then the releases from before.
-/// Drafts never reach the anonymous API, and launcher releases are left out.
+/// The bundled build in an Elyhorizon preview, or the published Horizon game builds, newest first.
 pub fn releases() -> Result<Vec<Release>, String> {
+    if let Some(tag) = bundled_game_tag() {
+        return bundled_release(tag).map(|release| vec![release]);
+    }
     Ok(game_releases(&release_list()?))
+}
+
+pub fn bundled_game_tag() -> Option<&'static str> {
+    option_env!("HORIZON_BUNDLED_GAME_TAG").filter(|tag| !tag.is_empty())
+}
+
+fn bundle_dir() -> &'static Path {
+    exe_path().parent().unwrap_or_else(|| Path::new("."))
+}
+
+fn bundle_error() -> String {
+    crate::i18n::tr("The bundled game files are incomplete. Reinstall the Elyhorizon preview.")
+        .to_string()
+}
+
+fn bundled_release(tag: &str) -> Result<Release, String> {
+    let client = bundle_dir().join(CLIENT);
+    let files = bundle_dir().join("game-files");
+    if !files.join("research-lock.json").is_file() || preparer_binary(&files).is_none() {
+        return Err(bundle_error());
+    }
+    let size = fs::metadata(&client)
+        .ok()
+        .filter(|file| file.is_file())
+        .ok_or_else(bundle_error)?
+        .len();
+    let url = url::Url::from_file_path(plain(&client)).map_err(|_| bundle_error())?;
+    Ok(Release {
+        tag: tag.to_string(),
+        name: crate::i18n::tr("Elyhorizon RX 7700S Preview").to_string(),
+        body: String::new(),
+        date: String::new(),
+        asset: Some((url.to_string(), size)),
+        // This is the default playable build of this installer.
+        prerelease: false,
+        nightly: None,
+    })
 }
 
 /// The game's builds in `list`, newest first. A Nightly is listed under the version it installs as
@@ -711,6 +749,12 @@ fn unpack(archive: &Path, url: &str, to: &Path) -> Result<(), String> {
 /// the fraction done.
 pub fn install(release: &Release, progress: impl Fn(f32)) -> Result<(), String> {
     let tag = release.tag.as_str();
+    if bundled_game_tag() == Some(tag) {
+        install_bundled(tag)?;
+        reuse_prepared_for(tag);
+        progress(1.0);
+        return Ok(());
+    }
     let sha256 = match &release.nightly {
         // Signed for the Nightly channel, served under its own GitHub tag.
         Some(published) => crate::signed::nightly_digest(
@@ -723,6 +767,32 @@ pub fn install(release: &Release, progress: impl Fn(f32)) -> Result<(), String> 
         None => return Err(format!("{tag} is not a Horizon release.")),
     };
     install_as(release, tag, &sha256, progress)
+}
+
+/// Stage the install on the same volume, then publish the completed version in one rename.
+fn install_bundled(tag: &str) -> Result<(), String> {
+    let target = version_dir(tag);
+    if target.join(COMPLETE).is_file() {
+        return Ok(());
+    }
+    bundled_release(tag)?;
+    let root = versions_dir();
+    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
+    let partial = root.join(format!(".{tag}.partial-{:016x}", u64::from_ne_bytes(nonce)));
+    fs::create_dir(&partial).map_err(|e| e.to_string())?;
+    let result = (|| {
+        copy_dir(&bundle_dir().join("game-files"), &partial)?;
+        horizon_prepare::clone_or_copy(&bundle_dir().join(CLIENT), &partial.join(CLIENT))?;
+        fs::write(partial.join(COMPLETE), "")?;
+        match fs::rename(&partial, &target) {
+            Err(_) if target.join(COMPLETE).is_file() => Ok(()),
+            result => result,
+        }
+    })();
+    let _ = fs::remove_dir_all(&partial);
+    result.map_err(|e| e.to_string())
 }
 
 /// Downloads `release`'s archive for this platform, checks it against `sha256` (its signed
@@ -2182,9 +2252,10 @@ pub fn client_command(tag: &str) -> Command {
 /// show Horizon's name and icon (game_app.rs); the bare binary elsewhere, or if that fails.
 fn client_program(tag: &str) -> PathBuf {
     let dir = version_dir(tag);
-    if let Some(bundled) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| bundled_client(tag, &dir, exe.parent()?))
+    if bundled_game_tag().is_none()
+        && let Some(bundled) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| bundled_client(tag, &dir, exe.parent()?))
     {
         return bundled;
     }
@@ -2561,6 +2632,14 @@ fn launcher_update_from(releases: &[Release], own: &str) -> Option<Release> {
 pub fn releases_and_updates(
     on_releases: impl FnOnce(Result<Vec<Release>, String>),
 ) -> Result<Updates, String> {
+    if let Some(tag) = bundled_game_tag() {
+        let release = bundled_release(tag);
+        on_releases(release.clone().map(|r| vec![r]));
+        return Ok(Updates {
+            horizon: (!installed().iter().any(|t| t == tag)).then_some(release?),
+            launcher: None,
+        });
+    }
     releases_and_updates_with(release_list, installed, launcher_releases_in, on_releases)
 }
 
