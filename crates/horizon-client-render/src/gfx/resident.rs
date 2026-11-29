@@ -29,6 +29,25 @@ impl Column {
     }
 }
 
+const REGION_SHIFT: i32 = 3;
+const REGION_COLUMNS: i32 = 1 << REGION_SHIFT;
+
+/// An 8×8 group of resident columns. Vertical bounds only grow while the
+/// group is resident, so they always enclose the current columns.
+struct Region {
+    columns: u64,
+    low: i32,
+    high: i32,
+}
+
+fn region_column(x: i32, z: i32) -> ((i32, i32), u64) {
+    let mask = REGION_COLUMNS - 1;
+    (
+        (x >> REGION_SHIFT, z >> REGION_SHIFT),
+        1 << ((z & mask) * REGION_COLUMNS + (x & mask)),
+    )
+}
+
 /// Values of type `T` per section key, in a dense list with stable keys and
 /// slots that move only when a section is removed.
 pub struct Resident<T> {
@@ -39,6 +58,8 @@ pub struct Resident<T> {
     slots: FxHashMap<SectionKey, u32>,
     columns: Vec<Column>,
     column_index: FxHashMap<(i32, i32), u32>,
+    regions: FxHashMap<(i32, i32), Region>,
+    revision: u64,
 }
 
 impl<T> Default for Resident<T> {
@@ -50,11 +71,16 @@ impl<T> Default for Resident<T> {
             slots: FxHashMap::default(),
             columns: Vec::new(),
             column_index: FxHashMap::default(),
+            regions: FxHashMap::default(),
+            revision: 0,
         }
     }
 }
 
 impl<T> Resident<T> {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
     pub fn len(&self) -> usize {
         self.items.len()
     }
@@ -73,6 +99,7 @@ impl<T> Resident<T> {
                 .map(|c| c.sections.capacity() * size_of::<(i32, u32)>())
                 .sum::<usize>()
             + self.column_index.capacity() * (size_of::<((i32, i32), u32)>() + 1)
+            + self.regions.capacity() * (size_of::<((i32, i32), Region)>() + 1)
     }
     pub fn contains(&self, key: SectionKey) -> bool {
         self.slots.contains_key(&key)
@@ -100,14 +127,17 @@ impl<T> Resident<T> {
     }
     /// Sections from now on count from `min_y` (a level of another column).
     pub fn set_min_y(&mut self, min_y: i32) {
+        self.revision = self.revision.wrapping_add(1);
         self.min_y = min_y;
     }
     pub fn clear(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
         self.items.clear();
         self.bounds.clear();
         self.slots.clear();
         self.columns.clear();
         self.column_index.clear();
+        self.regions.clear();
     }
     /// Adds or replaces `key`'s value with default 16x16x16 bounds.
     #[cfg(test)]
@@ -116,6 +146,7 @@ impl<T> Resident<T> {
     }
     /// Adds or replaces `key`'s value with optional tight geometry bounds.
     pub fn insert_with_bounds(&mut self, key: SectionKey, value: T, bounds: Option<[Vec3; 2]>) {
+        self.revision = self.revision.wrapping_add(1);
         if let Some(&slot) = self.slots.get(&key) {
             self.items[slot as usize].1 = value;
             self.bounds[slot as usize] = bounds;
@@ -125,6 +156,15 @@ impl<T> Resident<T> {
         self.items.push((key, value));
         self.bounds.push(bounds);
         self.slots.insert(key, slot);
+        let (region, bit) = region_column(key.0, key.2);
+        let region = self.regions.entry(region).or_insert(Region {
+            columns: 0,
+            low: key.1,
+            high: key.1,
+        });
+        region.columns |= bit;
+        region.low = region.low.min(key.1);
+        region.high = region.high.max(key.1);
         let column = match self.column_index.get(&(key.0, key.2)) {
             Some(&c) => &mut self.columns[c as usize],
             None => {
@@ -147,12 +187,14 @@ impl<T> Resident<T> {
     /// Removes every section of the `gone` columns, the others keeping their order: one
     /// pass over the store, where `remove` moves a slot and looks its column up for each.
     pub fn remove_columns(&mut self, gone: &FxHashSet<(i32, i32)>) -> Vec<T> {
+        self.revision = self.revision.wrapping_add(1);
         // Every column (a far teleport): emptied, without a lookup per section.
         if self.columns.iter().all(|c| gone.contains(&(c.x, c.z))) {
             self.bounds.clear();
             self.slots.clear();
             self.columns.clear();
             self.column_index.clear();
+            self.regions.clear();
             return std::mem::take(&mut self.items)
                 .into_iter()
                 .map(|(_, value)| value)
@@ -163,6 +205,7 @@ impl<T> Resident<T> {
         self.slots.clear();
         self.columns.clear();
         self.column_index.clear();
+        self.regions.clear();
         let mut removed = Vec::new();
         for ((key, value), bounds) in items.into_iter().zip(bounds) {
             if gone.contains(&(key.0, key.2)) {
@@ -175,6 +218,7 @@ impl<T> Resident<T> {
     }
     pub fn remove(&mut self, key: SectionKey) -> Option<T> {
         let slot = self.slots.remove(&key)?;
+        self.revision = self.revision.wrapping_add(1);
         let c = self.column_index[&(key.0, key.2)] as usize;
         let column = &mut self.columns[c];
         let at = column
@@ -184,6 +228,13 @@ impl<T> Resident<T> {
             .expect("section in its column");
         column.sections.swap_remove(at);
         if column.sections.is_empty() {
+            let (region, bit) = region_column(key.0, key.2);
+            if let Some(columns) = self.regions.get_mut(&region) {
+                columns.columns &= !bit;
+                if columns.columns == 0 {
+                    self.regions.remove(&region);
+                }
+            }
             self.column_index.remove(&(key.0, key.2));
             self.columns.swap_remove(c);
             if let Some(moved) = self.columns.get(c) {
@@ -317,17 +368,17 @@ impl<T> Resident<T> {
         out: &mut Vec<Visible>,
     ) {
         let from = camera_column(camera);
-        for column in &self.columns {
+        let mut collect = |column: &Column, region_inside: bool| {
             let near = in_view_distance(from, radius, column.x, column.z);
             if !near && !beyond(column.x, column.z) {
-                continue;
+                return;
             }
             let min = origin((column.x, column.low, column.z), self.min_y, camera).as_vec3();
             let top = origin((column.x, column.high, column.z), self.min_y, camera).as_vec3();
             let max = top + Vec3::splat(16.0);
-            let inside = frustum.contains(min, max);
+            let inside = region_inside || frustum.contains(min, max);
             if !inside && !frustum.intersects(min, max) {
-                continue;
+                return;
             }
             let ox = f64::from(column.x * 16) - camera.x;
             let oz = f64::from(column.z * 16) - camera.z;
@@ -374,6 +425,34 @@ impl<T> Resident<T> {
                         slot,
                         origin: min.to_array(),
                     });
+                }
+            }
+        };
+        if self.columns.len() <= REGION_COLUMNS as usize * REGION_COLUMNS as usize {
+            for column in &self.columns {
+                collect(column, false);
+            }
+        } else {
+            for (&(x, z), region) in &self.regions {
+                let (x, z) = (x * REGION_COLUMNS, z * REGION_COLUMNS);
+                let min = origin((x, region.low, z), self.min_y, camera).as_vec3();
+                let max = origin(
+                    (x + REGION_COLUMNS - 1, region.high, z + REGION_COLUMNS - 1),
+                    self.min_y,
+                    camera,
+                )
+                .as_vec3()
+                    + Vec3::splat(16.0);
+                let inside = frustum.contains(min, max);
+                if !inside && !frustum.intersects(min, max) {
+                    continue;
+                }
+                let mut columns = region.columns;
+                while columns != 0 {
+                    let i = columns.trailing_zeros() as i32;
+                    columns &= columns - 1;
+                    let key = (x + i % REGION_COLUMNS, z + i / REGION_COLUMNS);
+                    collect(&self.columns[self.column_index[&key] as usize], inside);
                 }
             }
         }

@@ -13,14 +13,24 @@ pub struct Sorter {
 }
 
 impl Sorter {
+    #[cfg(test)]
     pub fn sort(&mut self, centers: &[[f32; 3]], camera: [f32; 3]) -> &[u32] {
+        self.order(centers, camera);
+        self.indices()
+    }
+
+    fn order(&mut self, centers: &[[f32; 3]], camera: [f32; 3]) {
         self.order.clear();
         self.order.extend(centers.iter().enumerate().map(|(i, c)| {
             let [x, y, z] = std::array::from_fn(|j| camera[j] - c[j]);
             (i as u32, x * x + y * y + z * z)
         }));
-        // VertexSorting uses a stable merge sort, preserving mesh order for ties.
-        self.order.sort_by(|a, b| b.1.total_cmp(&a.1));
+        // Break equal distances by mesh order, with no merge-sort allocation.
+        self.order
+            .sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    }
+
+    fn indices(&mut self) -> &[u32] {
         self.indices.clear();
         for &(quad, _) in &self.order {
             let v = quad * 4;
@@ -33,6 +43,8 @@ impl Sorter {
 pub struct SortState {
     centers: Vec<[f32; 3]>,
     last: Option<([i32; 3], [i32; 3])>,
+    /// The per-quad order already present in the GPU index buffer.
+    last_order: Vec<u32>,
 }
 
 impl SortState {
@@ -40,6 +52,7 @@ impl SortState {
         Self {
             centers,
             last: None,
+            last_order: Vec::new(),
         }
     }
 
@@ -60,10 +73,7 @@ impl SortState {
             return None;
         }
         self.last = Some((block, [0; 3]));
-        Some(sorter.sort(
-            &self.centers,
-            std::array::from_fn(|i| (camera[i] - f64::from(origin[i])) as f32),
-        ))
+        self.sorted_indices(camera, origin, sorter)
     }
 
     /// TranslucencyPointOfView and ResortTransparencyTask: diagonal views keep
@@ -84,10 +94,31 @@ impl SortState {
             return None;
         }
         self.last = Some((block, pov));
-        Some(sorter.sort(
+        self.sorted_indices(camera, origin, sorter)
+    }
+
+    fn sorted_indices<'a>(
+        &mut self,
+        camera: [f64; 3],
+        origin: [i32; 3],
+        sorter: &'a mut Sorter,
+    ) -> Option<&'a [u32]> {
+        sorter.order(
             &self.centers,
             std::array::from_fn(|i| (camera[i] - f64::from(origin[i])) as f32),
-        ))
+        );
+        if sorter
+            .order
+            .iter()
+            .map(|&(quad, _)| quad)
+            .eq(self.last_order.iter().copied())
+        {
+            return None;
+        }
+        self.last_order.clear();
+        self.last_order
+            .extend(sorter.order.iter().map(|&(quad, _)| quad));
+        Some(sorter.indices())
     }
 }
 
@@ -132,7 +163,7 @@ mod tests {
         assert!(
             state
                 .update([-29_999_998.9, -63.1, 30_000_000.9], origin, &mut sorter)
-                .is_some()
+                .is_none()
         );
     }
     #[test]

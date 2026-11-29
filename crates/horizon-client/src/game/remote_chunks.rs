@@ -13,7 +13,6 @@ use horizon_protocol::{
     packets::play::{self, Clientbound as C},
     registry::DimensionType,
 };
-use horizon_world::attachments::Holder;
 use std::sync::{
     Arc,
     mpsc::{self, TryRecvError},
@@ -294,9 +293,7 @@ impl Game<'_> {
         } else {
             self.streaming.insert_remote(&mut self.world, chunk);
         }
-        self.world
-            .block_entities
-            .retain(|k, _| (k.0 >> 4, k.2 >> 4) != (x, z));
+        self.world.block_entities.remove_column((x, z));
         for info in &p.chunk.block_entities {
             let pos = (
                 x * 16 + i32::from(info.packed_xz as u8 >> 4),
@@ -309,12 +306,8 @@ impl Game<'_> {
             self.remote_block_entity_data([pos.0, pos.1, pos.2], info.kind, &info.tag);
         }
         if let Some(r) = self.remote.as_mut() {
-            r.attachments.retain(|holder, _| match *holder {
-                Holder::BlockEntity([bx, by, bz]) => {
-                    (bx >> 4, bz >> 4) != (x, z)
-                        || self.world.block_entities.contains_key(&(bx, by, bz))
-                }
-                _ => true,
+            r.attachments.retain_block_entities((x, z), |[bx, by, bz]| {
+                self.world.block_entities.contains_key(&(bx, by, bz))
             });
         }
     }

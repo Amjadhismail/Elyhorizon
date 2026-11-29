@@ -552,6 +552,8 @@ const SECTION_COPY_LIMIT: u64 = 64 << 20;
 /// first is larger (`move_off_page`): a page empties over a few frames, with
 /// no hitch.
 const COMPACT_BUDGET: u64 = 32 << 20;
+/// Geometry uploads and arena maintenance share this allowance during streaming.
+const COMPACT_STREAMING_BUDGET: u64 = 4 << 20;
 /// A large translucent page starts to shrink (`Renderer::shrink_translucent`)
 /// this long after terrain last arrived, and `SHRINK_RETRY` after a try found
 /// no room.
@@ -759,6 +761,16 @@ pub struct ScreenshotRequest {
     /// F2's: drawn at the game's resolution (Resolution Scale above 100%) times
     /// `Renderer::screenshot_quality`, not the window's.
     pub scaled: bool,
+}
+
+#[derive(PartialEq)]
+struct TerrainView {
+    camera: DVec3,
+    projection: Mat4,
+    mirror_plane: Option<f32>,
+    radius: i32,
+    sections: u64,
+    occlusion: Option<u64>,
 }
 pub struct Renderer {
     instance: wgpu::Instance,
@@ -976,6 +988,8 @@ pub struct Renderer {
     lod_leaving: Vec<(SectionKey, std::time::Instant)>,
     /// Finished tile meshes `upload_lods` has yet to upload.
     lod_pending: Option<lod::Pending>,
+    /// Earliest time a far tile or its previous mesh is done fading.
+    lod_cleanup_at: Option<Instant>,
     detail_columns: FxHashMap<(i32, i32), SectionMask>,
     /// Bumped whenever a column becomes or stops being complete.
     detail_revision: u64,
@@ -1001,13 +1015,17 @@ pub struct Renderer {
     indirect_capacity: u64,
     /// Indirect draws may set `first_instance` (the section origin).
     pub multi_draw: bool,
+    /// Separate opaque and alpha-tested geometry for an overdraw A/B test.
+    pub split_solid: bool,
     /// Per-frame scratch, kept to avoid allocating every frame.
     visible: Vec<resident::Visible>,
+    terrain_view: Option<TerrainView>,
     visible_lods: Vec<lod::Visible>,
     /// The sections a shader pack's shadow camera sees (`pack_post::ShadowView`).
     shadow_visible: Vec<resident::Visible>,
     translucent_draws: Vec<(u64, usize, [u32; 5], (u32, Option<u32>))>,
     origins: Vec<[f32; 4]>,
+    uploaded_origins: Vec<[f32; 4]>,
     /// `DrawIndexedIndirectArgs` words: index count, instance count, first
     /// index, base vertex, first instance.
     draws: Vec<[u32; 5]>,
@@ -1116,6 +1134,7 @@ pub struct Renderer {
     pub screenshot: Option<ScreenshotRequest>,
     /// Outcome of the last screenshot: frame size, or the error.
     pub screenshot_result: Option<std::result::Result<[u32; 2], String>>,
+    icon_readback: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Screenshot Quality (Horizon setting): a `scaled` screenshot's frame is this many
     /// times the game's resolution (1, 2, 4 or 8).
     pub screenshot_quality: u32,
@@ -1782,6 +1801,7 @@ async fn open_backend(
         | oit::features(&adapter)
         | (adapter.features()
             & (wgpu::Features::INDIRECT_FIRST_INSTANCE
+                | wgpu::Features::PIPELINE_CACHE
                 | wgpu::Features::MAPPABLE_PRIMARY_BUFFERS
                 | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
                 | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
@@ -2066,6 +2086,12 @@ impl Renderer {
                         wgpu::PresentMode::Fifo
                     }
                 });
+            if info.backend == wgpu::Backend::Vulkan
+                && let Ok(value) = std::env::var("HORIZON_VULKAN_FRAME_LATENCY")
+                && let Ok(latency @ 1..=3) = value.parse::<u32>()
+            {
+                config.desired_maximum_frame_latency = latency;
+            }
             if previous.is_none() {
                 startup_step(format_args!(
                     "device ready; configuring the surface ({}x{} {:?}, {:?})",
@@ -3771,9 +3797,11 @@ impl Renderer {
         let static_entity_index_quads = 1 << 14;
         let static_entity_indices = Self::quad_indices(&device, static_entity_index_quads);
         let flat_wanted = flat::wanted(&adapter, &device);
-        // Metal draws solid terrain in two passes (`split_solid`): meshes put all
-        // their opaque quads first, so each pass draws its part in a run or two.
-        crate::mesher::group_parts(adapter.get_info().backend == wgpu::Backend::Metal);
+        // Meshes put opaque quads first when the renderer draws separate passes.
+        let split_solid = info.backend == wgpu::Backend::Metal
+            || (info.backend == wgpu::Backend::Vulkan
+                && std::env::var("HORIZON_VULKAN_SPLIT_SOLID").as_deref() == Ok("1"));
+        crate::mesher::group_parts(split_solid);
         // Readable as storage where flat draws run: a shader pack's terrain program reads them.
         let arena = arena::Arena::new(
             &device,
@@ -4044,6 +4072,7 @@ impl Renderer {
             lod_retiring: Default::default(),
             lod_leaving: Vec::new(),
             lod_pending: None,
+            lod_cleanup_at: None,
             detail_columns: Default::default(),
             detail_revision: 0,
             arena,
@@ -4057,11 +4086,14 @@ impl Renderer {
             indirect,
             indirect_capacity: 1024,
             multi_draw,
+            split_solid,
             visible: Vec::new(),
+            terrain_view: None,
             visible_lods: Vec::new(),
             shadow_visible: Vec::new(),
             translucent_draws: Vec::new(),
             origins: Vec::new(),
+            uploaded_origins: Vec::new(),
             draws: Vec::new(),
             draw_pages: Vec::new(),
             phase2_draws: Vec::new(),
@@ -4112,6 +4144,7 @@ impl Renderer {
             started: Instant::now(),
             screenshot: None,
             screenshot_result: None,
+            icon_readback: None,
             screenshot_quality: 1,
             screenshot_halvings: 0,
             gamma: 0.5,
@@ -4718,7 +4751,14 @@ impl Renderer {
     /// of the translucent arena and the sorted indices are `shrink_translucent`'s.
     /// Returns what is left of the frame's `COMPACT_BUDGET`.
     fn compact_arena(&mut self) -> u64 {
-        let mut budget = COMPACT_BUDGET;
+        let mut budget = if self.section_copy_bytes != 0 || self.lod_pending.is_some() {
+            COMPACT_STREAMING_BUDGET.saturating_sub(self.section_copy_bytes)
+        } else {
+            COMPACT_BUDGET
+        };
+        if budget == 0 {
+            return 0;
+        }
         if self.arena.closing().is_none()
             && let Some(page) = self.arena.sparsest()
         {
@@ -4759,6 +4799,9 @@ impl Renderer {
     /// first; only starts wait, a move under way finishes even if terrain comes
     /// again (stopped, the page would stay closed while the new one fills).
     fn shrink_translucent(&mut self, left: u64) {
+        if left == 0 {
+            return;
+        }
         let Some(vertices) = self.translucent_arena.as_mut() else {
             return; // split off: nothing to shrink
         };
@@ -4950,6 +4993,7 @@ impl Renderer {
         self.lod_retiring.clear();
         self.lod_leaving.clear();
         self.lod_pending = None;
+        self.lod_cleanup_at = None;
         self.detail_columns.clear();
         self.detail_revision += 1;
         // A dimension change drops every page at once: freed later, off this thread.
@@ -5831,6 +5875,9 @@ impl Renderer {
         }
     }
     pub fn render(&mut self, frame: &Frame) -> Result<bool> {
+        if self.icon_readback_pending() {
+            let _ = self.device.poll(wgpu::PollType::Poll);
+        }
         // A lost device cannot accept uploads either. Leave recovery to the
         // owner instead of submitting atlas patches to the invalid device.
         if self.device_lost() {
@@ -5941,10 +5988,6 @@ impl Renderer {
     fn draw_frame(&mut self, frame: &Frame, checks: Option<GpuChecks>) -> Result<bool> {
         // Its steps as spans (HORIZON_SPIKES): each lap names the step that just ended.
         let mut laps = crate::spans::laps();
-        let landing = Instant::now();
-        self.land_frame();
-        // Waiting for the previous frame (offscreen: at most two on the GPU), not work.
-        let landed = landing.elapsed();
         self.queue.take_waited();
         // World frames alone follow the shader pack: the game loads the picked one
         // before it draws one. Title frames draw no terrain and keep the layout
@@ -5987,6 +6030,8 @@ impl Renderer {
                 return Err("the graphics device was lost".into());
             }
             self.frame_gen.stop();
+            // Reconfiguration can invalidate the previous frame's surface texture.
+            self.queue.wait();
             if Self::configure(
                 &self.device,
                 surface,
@@ -6018,6 +6063,11 @@ impl Renderer {
         }
         // Waits for the submit thread since the last frame's present (this frame's uploads).
         let queued = self.queue.take_waited();
+        // Keep preparing independent commands while the previous frame is being submitted.
+        let landing = Instant::now();
+        self.land_frame();
+        let landed = landing.elapsed();
+        self.queue.take_waited();
         let acquire = Instant::now();
         let fg_frames = fg
             .then(|| {
@@ -6376,26 +6426,36 @@ impl Renderer {
             .map(|&((x, _, z), _)| (x, z))
             .collect();
         let mut visible = std::mem::take(&mut self.visible);
-        visible.clear();
-        crate::spans::time("visibility", || {
-            self.sections.visible(
+        let radius = (frame.detail_distance / 16.0) as i32;
+        let terrain_view =
+            (!frame.title && cutout.is_empty() && leaving.is_empty()).then(|| TerrainView {
                 camera,
-                (frame.detail_distance / 16.0) as i32,
-                &Frusta(view, mirror),
-                |k| !culling || reachable.contains(k),
-                |x, z| {
-                    (!cutout.is_empty() && cutout.contains(&(x, z)))
-                        || (!leaving.is_empty() && leaving.contains(&(x, z)))
-                },
-                &mut visible,
-            )
-        });
+                projection: cull_proj,
+                mirror_plane,
+                radius,
+                sections: self.sections.revision(),
+                occlusion: culling.then(|| reachable.revision()),
+            });
+        if terrain_view.is_none() || self.terrain_view.take() != terrain_view {
+            visible.clear();
+            if !frame.title {
+                crate::spans::time("visibility", || {
+                    self.sections.visible(
+                        camera,
+                        radius,
+                        &Frusta(view, mirror),
+                        |k| !culling || reachable.contains(k),
+                        |x, z| cutout.contains(&(x, z)) || leaving.contains(&(x, z)),
+                        &mut visible,
+                    )
+                });
+            }
+        }
+        self.terrain_view = terrain_view;
         let now = std::time::Instant::now();
         let mut visible_lods = std::mem::take(&mut self.visible_lods);
         visible_lods.clear();
-        if frame.title {
-            visible.clear();
-        } else {
+        if !frame.title {
             visible_lods.extend(
                 self.lods
                     .iter()
@@ -6498,6 +6558,7 @@ impl Renderer {
         let instances = self.drawn_sections + shadow_visible.len();
         if instances as u64 > self.instance_capacity {
             self.instance_capacity = (instances as u64).next_power_of_two();
+            self.uploaded_origins.clear();
             self.instances = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Section origins"),
                 size: self.instance_capacity * 16,
@@ -6548,13 +6609,13 @@ impl Renderer {
                         .map(|v| section_instance(v.origin, 0, visibility(v.key))),
                 ),
         );
-        if !self.origins.is_empty() {
-            self.uploads.buffer(
-                &mut encoder,
-                &self.instances,
-                0,
-                bytemuck::cast_slice(&self.origins),
-            );
+        let origin_bytes: &[u8] = bytemuck::cast_slice(&self.origins);
+        if !origin_bytes.is_empty()
+            && origin_bytes != bytemuck::cast_slice::<_, u8>(&self.uploaded_origins)
+        {
+            self.uploads
+                .buffer(&mut encoder, &self.instances, 0, origin_bytes);
+            std::mem::swap(&mut self.origins, &mut self.uploaded_origins);
         }
         // Solid sections front to back, then translucent ones back to front,
         // as one list of indirect draws over the section arena.
@@ -6588,10 +6649,10 @@ impl Renderer {
         self.phase2_pages.clear();
         self.solid_runs.clear();
         self.phase2_runs.clear();
-        // On Metal, phase 1 goes the opaque quads of every list, then the cutout
+        // With a split pass, phase 1 goes the opaque quads of every list, then the cutout
         // ones (`Part`), each solid pass drawing its own: `[..opaque_draws]`,
         // then the rest. A fading list's quads all draw in the cutout pass.
-        let split_solid = self.info.backend == wgpu::Backend::Metal;
+        let split_solid = self.split_solid;
         let parts = |fading: bool| -> &'static [(u8, Quads)] {
             match (split_solid, fading) {
                 (false, _) => &[(0, Quads::All)],
@@ -7342,6 +7403,17 @@ impl Renderer {
             frame.hud,
             [self.config.width, self.config.height],
         );
+        let phase2_pages = &self.draw_pages[phase1_draws as usize..solid_draws as usize];
+        let compact_page = self
+            .cull
+            .as_ref()
+            .filter(|c| c.wants_compaction())
+            .and_then(|_| {
+                phase2_pages.first().and_then(|&(page, indices)| {
+                    (indices.is_none() && phase2_pages.iter().all(|&p| p == (page, None)))
+                        .then_some(page)
+                })
+            });
         if culling && let Some(cull) = &mut self.cull {
             cull.upload(
                 &self.device,
@@ -7350,6 +7422,7 @@ impl Renderer {
                 &self.draws[phase1_draws as usize..solid_draws as usize],
                 &self.instances,
                 &self.globals,
+                compact_page.is_some(),
             );
         }
         let flat_frame = match &mut self.flat {
@@ -7860,10 +7933,7 @@ impl Renderer {
             .filter(|_| !frame.title)
             .and_then(|n| Some((n.material.as_ref()?, &n.frame.group)));
         let solid_pipeline = material.map_or(&self.solid, |(m, _)| &m.solid);
-        // Two solid passes only where a discard costs the GPU its hidden surface
-        // removal: Apple's tiled GPUs, behind Metal. Elsewhere the second pass
-        // would double the solid draw calls and vertex work for nothing.
-        let split_solid = self.info.backend == wgpu::Backend::Metal;
+        let split_solid = self.split_solid;
         let translucent_pipeline = material.map_or(&self.translucent, |(m, _)| &m.translucent);
         let pack_flat = material.and_then(|(m, _)| m.flat.as_ref());
         // A material stage's translucent pass reads a copy of the depth the solid terrain
@@ -8100,6 +8170,10 @@ impl Renderer {
                             cull.test(&mut pass);
                             drop(pass);
                             cull.test_pass(&mut encoder, self.own_timing.as_mut());
+                            let compacted = compact_page.and_then(|page| {
+                                cull.compact_phase2(&mut encoder)
+                                    .map(|(args, count)| (page, args, count))
+                            });
                             pass = match &surface {
                                 Some(surface) => terrain_pass(&mut encoder, surface, false),
                                 None => world_pass_after_culling(
@@ -8120,13 +8194,24 @@ impl Renderer {
                             pass.set_vertex_buffer(1, self.instances.slice(..));
                             for (pipeline, _) in passes {
                                 pass.set_pipeline(pipeline);
-                                self.draw_sections(
-                                    &mut pass,
-                                    &cull.phase2,
-                                    phase1_draws,
-                                    phase1_draws,
-                                    solid_draws - phase1_draws,
-                                );
+                                if let Some((page, args, count)) = compacted {
+                                    pass.set_vertex_buffer(0, self.arena.buffer(page).slice(..));
+                                    pass.multi_draw_indexed_indirect_count(
+                                        args,
+                                        0,
+                                        count,
+                                        0,
+                                        solid_draws - phase1_draws,
+                                    );
+                                } else {
+                                    self.draw_sections(
+                                        &mut pass,
+                                        &cull.phase2,
+                                        phase1_draws,
+                                        phase1_draws,
+                                        solid_draws - phase1_draws,
+                                    );
+                                }
                             }
                         }
                         // Without culling, phase 1 is all the solid draws.
@@ -9027,10 +9112,14 @@ impl Renderer {
                         ),
                     }
                 }
-                self.screenshot_result = Some(
-                    self.write_screenshot(&request, &buffer)
-                        .map_err(|e| e.to_string()),
-                );
+                if request.size.is_some() {
+                    self.write_icon_later(request, buffer);
+                } else {
+                    self.screenshot_result = Some(
+                        self.write_screenshot(&request, &buffer)
+                            .map_err(|e| e.to_string()),
+                    );
+                }
             }
         }
         // The frame's own waits for the submit thread (its queue writes and passes).
@@ -9514,11 +9603,11 @@ impl Renderer {
             .recv()
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
-        let (width, height, row) = (
-            self.config.width as usize,
-            self.config.height as usize,
-            padded_row(self.config.width) as usize,
-        );
+        Self::read_mapped_frame(buffer, self.config.width, self.config.height)
+    }
+    fn read_mapped_frame(buffer: &wgpu::Buffer, width: u32, height: u32) -> Result<Vec<[u8; 4]>> {
+        let row = padded_row(width) as usize;
+        let (width, height) = (width as usize, height as usize);
         let mut pixels = Vec::with_capacity(width * height);
         {
             let data = buffer.get_mapped_range(..).map_err(|e| e.to_string())?;
@@ -9534,12 +9623,64 @@ impl Renderer {
         request: &ScreenshotRequest,
         buffer: &wgpu::Buffer,
     ) -> Result<[u32; 2]> {
-        let bgra = matches!(
-            self.config.format.remove_srgb_suffix(),
-            wgpu::TextureFormat::Bgra8Unorm
-        );
-        let mut pixels = Vec::with_capacity((self.config.width * self.config.height * 4) as usize);
-        for px in self.read_frame(buffer)? {
+        Self::encode_screenshot(
+            request,
+            self.read_frame(buffer)?,
+            self.config.width,
+            self.config.height,
+            self.config.format,
+        )
+    }
+    pub fn icon_readback_pending(&self) -> bool {
+        self.icon_readback
+            .as_ref()
+            .is_some_and(|pending| pending.load(std::sync::atomic::Ordering::Acquire))
+    }
+    fn write_icon_later(&mut self, request: ScreenshotRequest, buffer: wgpu::Buffer) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let pending = Arc::new(AtomicBool::new(true));
+        self.icon_readback = Some(pending.clone());
+        let (width, height, format) = (self.config.width, self.config.height, self.config.format);
+        let mapped = buffer.clone();
+        buffer.map_async(wgpu::MapMode::Read, .., move |result| {
+            if let Err(error) = result {
+                log::warn!("Horizon: world icon readback failed: {error}");
+                pending.store(false, Ordering::Release);
+                return;
+            }
+            let done = pending.clone();
+            if let Err(error) =
+                std::thread::Builder::new()
+                    .name("World icon".into())
+                    .spawn(move || {
+                        let result =
+                            Self::read_mapped_frame(&mapped, width, height).and_then(|pixels| {
+                                Self::encode_screenshot(&request, pixels, width, height, format)
+                            });
+                        if let Err(error) = result {
+                            log::warn!("Horizon: world icon write failed: {error}");
+                        }
+                        done.store(false, Ordering::Release);
+                    })
+            {
+                log::warn!("Horizon: world icon worker failed: {error}");
+                pending.store(false, Ordering::Release);
+            }
+        });
+    }
+    fn encode_screenshot(
+        request: &ScreenshotRequest,
+        source: Vec<[u8; 4]>,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> Result<[u32; 2]> {
+        let bgra = format.remove_srgb_suffix() == wgpu::TextureFormat::Bgra8Unorm;
+        let mut pixels = Vec::with_capacity(source.len() * 4);
+        for px in source {
             let (r, b) = if bgra { (px[2], px[0]) } else { (px[0], px[2]) };
             pixels.extend_from_slice(&[r, px[1], b, 255]);
         }
@@ -9549,9 +9690,9 @@ impl Renderer {
             Some(size) => (
                 size[0],
                 size[1],
-                square_downscale(&pixels, self.config.width, self.config.height, size),
+                square_downscale(&pixels, width, height, size),
             ),
-            None => (self.config.width, self.config.height, pixels),
+            None => (width, height, pixels),
         };
         let mut encoder = png::Encoder::new(
             std::io::BufWriter::new(std::fs::File::create(&request.path)?),

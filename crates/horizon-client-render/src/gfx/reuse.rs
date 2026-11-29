@@ -13,7 +13,7 @@
 //! ids are never reused while they are keys.
 use std::{
     collections::HashMap,
-    sync::{Mutex, PoisonError},
+    sync::{Mutex, OnceLock, PoisonError},
 };
 
 /// One map of kept objects with the generation each was last asked for in.
@@ -69,6 +69,7 @@ pub struct Reuse {
     bind_group_layouts: Kept<wgpu::BindGroupLayout>,
     pipeline_layouts: Kept<wgpu::PipelineLayout>,
     render: Kept<wgpu::RenderPipeline>,
+    driver_cache: OnceLock<Option<wgpu::PipelineCache>>,
 }
 
 impl Reuse {
@@ -148,7 +149,15 @@ impl On<'_> {
     ) -> wgpu::RenderPipeline {
         let key = format!("{descriptor:?}");
         self.reuse.render.get(key, self.generation, || {
-            self.device.create_render_pipeline(descriptor)
+            let cache = self
+                .reuse
+                .driver_cache
+                .get_or_init(|| horizon_hdr::empty_pipeline_cache(self.device));
+            self.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    cache: descriptor.cache.or(cache.as_ref()),
+                    ..descriptor.clone()
+                })
         })
     }
 }

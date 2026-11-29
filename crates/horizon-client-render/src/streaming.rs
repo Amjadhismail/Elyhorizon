@@ -10,7 +10,7 @@ use crate::{
     graphics::LeafCullingMode,
     light::{LightChanges, LightTables, apply_lighting, apply_relighting, light_chunk},
     mesher::{MeshScratch, MeshTables, Mesher, Region, SectionMesh, borrow},
-    world::World,
+    world::{DirtySections, World},
 };
 use horizon_core::biome::BiomeZoom;
 use horizon_threads::jobs::{Class, PerWorker, Rank, Registration, Source};
@@ -440,7 +440,7 @@ pub struct Streaming {
     order_area: Option<((i32, i32), i32)>,
     /// What the queued jobs' priorities were computed from (`requeue`): the
     /// centre, the band, and the extra areas.
-    queue_basis: (((i32, i32), Option<Band>), Vec<((i32, i32), i32)>),
+    queue_basis: (((i32, i32), i32, Option<Band>), Vec<((i32, i32), i32)>),
     finishing: FxHashSet<(i32, i32)>,
     decorates: bool,
     /// `ChunkGenerator::decorates_beside_final`.
@@ -457,12 +457,14 @@ pub struct Streaming {
     /// Dirty sections of loaded columns past the render distance, meshed once
     /// the player comes closer, and the area they were set aside for.
     waiting: FxHashSet<(i32, i32, i32)>,
+    /// Dirty sections that only need another look after nearby light changes.
+    waiting_for_light: DirtySections,
     waiting_area: ((i32, i32), i32, usize),
     /// Proto chunks decoration wrote to since they were generated or saved.
     written: FxHashSet<(i32, i32)>,
     saves: Arc<dyn Saves>,
-    /// Results received while `save` waited, for the next `update`.
-    deferred: Vec<Done>,
+    /// Results already received, in arrival order, that still need applying.
+    deferred: VecDeque<Done>,
     sequence: u64,
     pub center: (i32, i32),
     /// The view distance around `center`; below 0, no area there (a dedicated
@@ -991,10 +993,11 @@ impl Streaming {
             lit: Default::default(),
             meshed: Default::default(),
             waiting: Default::default(),
+            waiting_for_light: Default::default(),
             waiting_area: ((0, 0), 0, 0),
             written: Default::default(),
             saves,
-            deferred: Vec::new(),
+            deferred: VecDeque::new(),
             sequence: 0,
             center: (0, 0),
             radius: 8,
@@ -1033,13 +1036,18 @@ impl Streaming {
     /// were made with the old resources; their results are dropped.
     pub fn reload_resources(&mut self, world: &mut World, context: Arc<WorkerContext>) {
         *self.shared.context.write().unwrap() = context;
+        self.shared
+            .queue
+            .lock()
+            .unwrap()
+            .retain(|job| !matches!(job.job, Job::Mesh(..)));
         self.meshing.clear();
         self.compile_started.clear();
+        self.waiting_for_light.clear();
+        let sections = SectionMask::below(world.layout().sections());
         for &(x, z) in world.chunks.keys() {
             if self.lit.contains(&(x, z)) {
-                for sy in 0..world.layout().sections() as i32 {
-                    world.dirty_sections.insert((x, sy, z));
-                }
+                world.dirty_sections.insert_mask((x, z), sections);
             }
         }
     }
@@ -1052,12 +1060,14 @@ impl Streaming {
         self.light_snapshots.remove(&key);
         world.chunks.insert(key, Arc::new(chunk));
         self.lit.insert(key);
+        self.wake_meshes_after_light(world, key);
         self.generated_total += 1;
+        let sections = SectionMask::below(world.layout().sections());
         for dz in -1..=1 {
             for dx in -1..=1 {
-                for sy in 0..world.layout().sections() as i32 {
-                    world.dirty_sections.insert((key.0 + dx, sy, key.1 + dz));
-                }
+                world
+                    .dirty_sections
+                    .insert_mask((key.0 + dx, key.1 + dz), sections);
             }
         }
     }
@@ -1165,6 +1175,7 @@ impl Streaming {
             self.lit.remove(&(x, z));
             self.meshed.remove(&(x, z));
             self.lighting.remove(&(x, z));
+            self.waiting_for_light.take_column(x, z);
             world.dirty_sections.take_column(x, z);
             chunks.extend(world.chunks.remove(&(x, z)));
         }
@@ -1194,14 +1205,37 @@ impl Streaming {
     /// it, and with it the decoration of the chunks around the player: at
     /// render distance 32 nothing was decorated until every proto chunk had
     /// been generated.
-    fn requeue(&mut self) {
-        let basis = (self.center, self.band);
+    fn requeue(&mut self, world: &mut World) {
+        let basis = (self.center, self.radius, self.band);
         if self.queue_basis.0 == basis && self.queue_basis.1 == self.extra {
             return;
         }
         self.queue_basis = (basis, self.extra.clone());
+        let mut postponed = Vec::new();
         let mut queue = self.shared.queue.lock().unwrap();
+        if self.mesh {
+            let ranges = self.ranges();
+            queue.retain(|job| {
+                let Job::Mesh(x, sy, z, _, seq, _) = &job.job else {
+                    return true;
+                };
+                let key = (*x, *sy, *z);
+                if self.meshing.get(&key) != Some(seq) {
+                    return false;
+                }
+                if ranges.in_view(*x, *z) {
+                    return true;
+                }
+                postponed.push(key);
+                false
+            });
+        }
         rank_again(&mut queue, |x, z| self.distance(x, z));
+        drop(queue);
+        for key in postponed {
+            self.meshing.remove(&key);
+            world.dirty_sections.insert(key);
+        }
     }
     fn receive_decorated(
         &mut self,
@@ -1318,9 +1352,10 @@ impl Streaming {
         world.chunks.insert(key, Arc::new(chunk));
         if loaded {
             self.lit.insert(key);
-            for sy in 0..world.layout().sections() as i32 {
-                world.dirty_sections.insert((key.0, sy, key.1));
-            }
+            self.wake_meshes_after_light(world, key);
+            world
+                .dirty_sections
+                .insert_mask(key, SectionMask::below(world.layout().sections()));
         }
         for dz in -1..=1 {
             for dx in -1..=1 {
@@ -1328,6 +1363,18 @@ impl Streaming {
                 if !loaded || world.chunks.get(&n).is_some_and(|c| !c.light_loaded) {
                     world.dirty_light.insert(n);
                 }
+            }
+        }
+    }
+    fn wake_meshes_after_light(&mut self, world: &mut World, (x, z): (i32, i32)) {
+        if self.waiting_for_light.is_empty() {
+            return;
+        }
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let column = (x + dx, z + dz);
+                let sections = self.waiting_for_light.take_column(column.0, column.1);
+                world.dirty_sections.insert_mask(column, sections);
             }
         }
     }
@@ -1504,6 +1551,24 @@ impl Streaming {
         &mut self,
         world: &mut World,
     ) -> (Vec<((i32, i32, i32), SectionMesh)>, Vec<Arc<Chunk>>) {
+        self.update_inner(world, None, true)
+    }
+    /// Per-frame streaming. Give ready work a finite slice of the window
+    /// thread and stop feeding meshing while completed uploads are backed up.
+    pub fn update_for_frame(
+        &mut self,
+        world: &mut World,
+        result_budget: std::time::Duration,
+        schedule_meshes: bool,
+    ) -> (Vec<((i32, i32, i32), SectionMesh)>, Vec<Arc<Chunk>>) {
+        self.update_inner(world, Some(result_budget), schedule_meshes)
+    }
+    fn update_inner(
+        &mut self,
+        world: &mut World,
+        result_budget: Option<std::time::Duration>,
+        schedule_meshes: bool,
+    ) -> (Vec<((i32, i32, i32), SectionMesh)>, Vec<Arc<Chunk>>) {
         let mut uploads = Vec::new();
         if self.paused {
             return (uploads, Vec::new());
@@ -1513,16 +1578,25 @@ impl Streaming {
         // at once when the view moves and every eighth tick otherwise: a
         // column can stay a little past the edge without anyone noticing.
         let area = (self.center, self.radius);
-        let sweep = area != self.scan_area || self.scan_age >= 8;
+        let scan_due = area != self.scan_area || self.scan_age >= 8;
         self.scan_area = area;
-        self.scan_age = if sweep { 0 } else { self.scan_age + 1 };
-        self.requeue();
+        self.scan_age = if scan_due { 0 } else { self.scan_age + 1 };
+        // A network client's cache is already evicted by the radius, view
+        // centre, and forget packets. There is no local world to sweep.
+        let sweep = !self.remote && scan_due;
+        self.requeue(world);
         self.relight_edits(world);
-        let deferred = std::mem::take(&mut self.deferred);
-        let received = self.shared.done.take();
+        self.deferred.append(&mut self.shared.done.take());
+        let deadline = result_budget.map(|time| std::time::Instant::now() + time);
         // Meshes made stale meanwhile, freed with the uploaded ones (`free`).
         let mut stale = Vec::new();
-        for done in deferred.into_iter().chain(received) {
+        let mut processed = false;
+        while !self.deferred.is_empty() {
+            if processed && deadline.is_some_and(|at| std::time::Instant::now() >= at) {
+                break;
+            }
+            let done = self.deferred.pop_front().expect("checked above");
+            processed = true;
             match done {
                 Done::Proto(x, z, proto, decorated) => {
                     self.generation_scan.exhausted = false;
@@ -1567,17 +1641,17 @@ impl Streaming {
                         }
                         chunk.lit = true;
                         if first {
+                            let sections = SectionMask::below(world.layout().sections());
                             for dz in -1..=1 {
                                 for dx in -1..=1 {
-                                    for sy in 0..world.layout().sections() as i32 {
-                                        world.dirty_sections.insert((x + dx, sy, z + dz));
-                                    }
+                                    world.dirty_sections.insert_mask((x + dx, z + dz), sections);
                                 }
                             }
                         } else {
                             Self::mark_light_changes(world, &changed);
                         }
                         self.replay_light_edits(world, x, z, snapshot);
+                        self.wake_meshes_after_light(world, (x, z));
                     }
                 }
                 Done::Meshed(x, sy, z, mesh, seq) => {
@@ -1607,7 +1681,7 @@ impl Streaming {
                 .chunks
                 .keys()
                 .copied()
-                .filter(|&(x, z)| !self.remote && self.ranges().unloaded(x, z, self.decorates))
+                .filter(|&(x, z)| self.ranges().unloaded(x, z, self.decorates))
                 .collect();
             for key in &far {
                 self.decorated.remove(key);
@@ -1621,6 +1695,7 @@ impl Streaming {
                 self.meshed.remove(key);
                 self.lighting.remove(key);
                 self.light_snapshots.remove(key);
+                self.waiting_for_light.take_column(key.0, key.1);
             }
             if !far.is_empty() {
                 let far: HashSet<(i32, i32)> = far.iter().copied().collect();
@@ -1877,6 +1952,10 @@ impl Streaming {
             world.dirty_sections.clear();
             return (uploads, removed);
         }
+        let mut room = (self.workers * 32).saturating_sub(self.meshing.len());
+        if !schedule_meshes || room == 0 {
+            return (uploads, removed);
+        }
         // Meshing once the column and its neighbours are lit, and the column
         // is within the render distance (`in_view_distance`, the columns
         // vanilla draws). Sections set aside past it come back
@@ -1901,8 +1980,8 @@ impl Streaming {
                 !back
             });
         }
-        // Column by column: the checks below hold for all of a column's
-        // sections, and columns waiting for light cost one look per frame.
+        // Column by column: a section waiting for light wakes when its own
+        // or a neighbour's light arrives.
         let mut candidates: Vec<(i64, i32, i32, SectionMask)> = Vec::new();
         let columns: Vec<_> = world.dirty_sections.columns().collect();
         for ((x, z), sections) in columns {
@@ -1930,6 +2009,8 @@ impl Streaming {
                 })
             });
             if !ready {
+                self.waiting_for_light.insert_mask((x, z), sections);
+                world.dirty_sections.take_column(x, z);
                 continue;
             }
             candidates.push((self.distance(x, z), x, z, sections));
@@ -1941,14 +2022,17 @@ impl Streaming {
         // jobs went stale long before a worker reached them (#3629). What
         // stays dirty is asked for again, from the current centre, as
         // capacity frees; `requeue` then has a small queue to keep close.
-        let room = (self.workers * 32).saturating_sub(self.meshing.len());
         nearest_first(&mut candidates, room);
         for (_, x, z, sections) in candidates {
             let Some(region) = Self::region(world, x, z) else {
                 continue;
             };
             world.dirty_sections.take_column(x, z);
-            for sy in sections.iter().map(|sy| sy as i32) {
+            let mut remaining = sections;
+            for sy in sections.iter().take(room) {
+                remaining.remove(sy);
+                room -= 1;
+                let sy = sy as i32;
                 let first = self.meshed.insert((x, z));
                 self.sequence += 1;
                 self.meshing.insert((x, sy, z), self.sequence);
@@ -1974,6 +2058,10 @@ impl Streaming {
                         },
                     ),
                 );
+            }
+            world.dirty_sections.insert_mask((x, z), remaining);
+            if room == 0 {
+                break;
             }
         }
         (uploads, removed)
@@ -2154,7 +2242,7 @@ impl Streaming {
                 Some(Done::LightView(x, z, proto, view)) => {
                     self.receive_light_view(x, z, proto, view)
                 }
-                Some(other) => self.deferred.push(other),
+                Some(other) => self.deferred.push_back(other),
                 None => {
                     log::warn!("Horizon: chunk generation did not finish before saving");
                     break;
@@ -2185,7 +2273,7 @@ impl Streaming {
                 Done::Generated(chunk) => self.receive_generated(chunk, world),
                 Done::Saved(protos) => self.receive_saved(protos),
                 Done::LightView(x, z, proto, view) => self.receive_light_view(x, z, proto, view),
-                other => self.deferred.push(other),
+                other => self.deferred.push_back(other),
             }
             if started.elapsed() >= std::time::Duration::from_millis(2) {
                 return false;
@@ -2284,7 +2372,7 @@ impl Streaming {
     /// takes it. A server pumps generation with this between its ticks.
     pub fn wait(&mut self, timeout: std::time::Duration) {
         if let Some(done) = self.shared.done.recv_timeout(timeout) {
-            self.deferred.push(done);
+            self.deferred.push_back(done);
         }
     }
 }

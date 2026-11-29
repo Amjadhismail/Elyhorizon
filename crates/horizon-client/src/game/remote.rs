@@ -42,7 +42,7 @@ use horizon_protocol::{
     text::{Language, plain},
 };
 use horizon_world::{
-    attachments::{Attachments, Holder},
+    attachments::Holder,
     level::InteractionResult,
     nbt::Tag,
     registry::BlockStateId,
@@ -457,7 +457,7 @@ pub(super) struct Remote {
     /// The server announced it carries mod messages.
     pub mod_net: bool,
     /// The synced attachments the server sent, by holder.
-    pub attachments: HashMap<Holder, Attachments>,
+    pub attachments: super::attachment_sync::RemoteAttachments,
     /// The server samples far terrain for us, this far at most (`lod_net`).
     pub far_terrain: Option<horizon_client::lod_net::Offer>,
     pub(super) builtin: Arc<Builtin>,
@@ -686,10 +686,10 @@ pub(super) struct Remote {
 /// time the player crossed a chunk border at 32 chunks; they decode on the
 /// chunk decoder's thread now, and the frame only inserts them.
 const CHUNK_PACKETS_PER_FRAME: Duration = Duration::from_millis(1);
-/// Events that have waited this long are all handled in the next frame,
-/// whatever inserting their columns costs, up to a column still decoding:
-/// the packets after a slow machine's chunks don't wait on its frames.
-const BACKLOG_LIMIT: Duration = Duration::from_millis(50);
+/// Give an old backlog extra time, while keeping the cost bounded in play.
+const CHUNK_BACKLOG_AGE: Duration = Duration::from_millis(50);
+const CHUNK_CATCH_UP_PER_FRAME: Duration = Duration::from_millis(2);
+const CHUNK_LOAD_PER_FRAME: Duration = Duration::from_millis(6);
 /// The open menu name of a server's horse inventory, then its chest's
 /// columns (the packet names no `MenuType`).
 const MOUNT_MENU: &str = "horizon:mount";
@@ -984,7 +984,7 @@ impl Game<'_> {
             features: vec!["minecraft:vanilla".into()],
             quiet_commands: false,
             mod_net: false,
-            attachments: HashMap::new(),
+            attachments: Default::default(),
             far_terrain: None,
             builtin,
             status: lang
@@ -1729,8 +1729,8 @@ impl Game<'_> {
     /// Process what the network thread received (once per frame, like the
     /// client's packet processor), in order. Chunk packets get
     /// `CHUNK_PACKETS_PER_FRAME`: once a frame has spent it, the events from
-    /// the next chunk packet on wait for the next frame, unless they have
-    /// already waited `BACKLOG_LIMIT`. A chunk packet still decoding holds
+    /// the next chunk packet on wait for the next frame. Older backlogs and
+    /// loading screens get a larger allowance. A chunk still decoding holds
     /// back what follows it.
     pub(super) fn poll_remote(&mut self) -> Result<()> {
         let Some(r) = self.remote.as_mut() else {
@@ -1752,7 +1752,14 @@ impl Game<'_> {
         }
         let overdue = r
             .backlog_since
-            .is_some_and(|since| since.elapsed() >= BACKLOG_LIMIT);
+            .is_some_and(|since| since.elapsed() >= CHUNK_BACKLOG_AGE);
+        let budget = if self.player.is_none() || r.level_load.is_active() {
+            CHUNK_LOAD_PER_FRAME
+        } else if overdue {
+            CHUNK_CATCH_UP_PER_FRAME
+        } else {
+            CHUNK_PACKETS_PER_FRAME
+        };
         let mut chunks = Duration::ZERO;
         // A run of ForgetLevelChunk (thousands when the server's view moves far: a
         // teleport at 32 chunks) is forgotten at once, before whatever follows it.
@@ -1765,8 +1772,9 @@ impl Game<'_> {
                 continue;
             }
             self.forget_remote_columns(&mut forgotten);
-            let chunk = matches!(item, Received::Chunk(_));
-            if chunk && !overdue && chunks >= CHUNK_PACKETS_PER_FRAME {
+            let chunk = matches!(item, Received::Chunk(_))
+                || matches!(&item, Received::Event(Event::Packet(p)) if matches!(&**p, C::LevelChunkWithLight(_)));
+            if chunk && chunks >= budget {
                 events.push_front(item);
                 break;
             }
@@ -1775,7 +1783,7 @@ impl Game<'_> {
                 Received::Event(event) => event,
                 Received::Chunk(format) => {
                     // A column still decoding waits for the next frame, with
-                    // what came after it, overdue or not.
+                    // what came after it, even while catching up.
                     let Some(next) = self.remote.as_ref().map(|r| r.decoder.next()) else {
                         break;
                     };
@@ -2185,9 +2193,45 @@ impl Game<'_> {
     /// two, plus three) chunks each way.
     pub(super) fn remote_chunk_in_range(&self, x: i32, z: i32) -> bool {
         self.remote.as_ref().is_none_or(|r| {
-            let range = r.view_distance.max(2) + 3;
-            (x - r.chunk_center.0).abs() <= range && (z - r.chunk_center.1).abs() <= range
+            let range = i64::from(r.view_distance.max(2)) + 3;
+            (i64::from(x) - i64::from(r.chunk_center.0)).abs() <= range
+                && (i64::from(z) - i64::from(r.chunk_center.1)).abs() <= range
         })
+    }
+    /// An ordinary one-chunk move only evicts the old window's trailing strips.
+    fn move_remote_chunk_center(&mut self, center: (i32, i32)) {
+        let Some(remote) = self.remote.as_mut() else {
+            return;
+        };
+        let (x, z) = std::mem::replace(&mut remote.chunk_center, center);
+        let (x, z) = (i64::from(x), i64::from(z));
+        let (dx, dz) = (i64::from(center.0) - x, i64::from(center.1) - z);
+        if dx == 0 && dz == 0 {
+            return;
+        }
+        let radius = i64::from(remote.view_distance.max(2)) + 3;
+        if dx.abs() > 1 || dz.abs() > 1 || (4 * radius + 2) as u64 >= self.world.chunks.len() as u64
+        {
+            self.drop_remote_chunks_out_of_range();
+            return;
+        }
+        let mut gone = horizon_client::fast_hash::FxHashSet::default();
+        let mut check = |x: i64, z: i64| {
+            if let (Ok(x), Ok(z)) = (i32::try_from(x), i32::try_from(z))
+                && self.world.chunks.contains_key(&(x, z))
+            {
+                gone.insert((x, z));
+            }
+        };
+        for offset in -radius..=radius {
+            if dx != 0 {
+                check(x - dx * radius, z + offset);
+            }
+            if dz != 0 {
+                check(x + offset, z - dz * radius);
+            }
+        }
+        self.forget_remote_columns(&mut gone);
     }
     /// The columns a moved or resized storage no longer holds.
     fn drop_remote_chunks_out_of_range(&mut self) {
@@ -2221,15 +2265,11 @@ impl Game<'_> {
             renderer.remove_columns(gone.iter().copied());
         }
         horizon_client::chunk::free_columns(freed, gone.len());
-        self.world
-            .block_entities
-            .retain(|k, _| !gone.contains(&(k.0 >> 4, k.2 >> 4)));
-        if let Some(r) = self.remote.as_mut() {
-            r.attachments.retain(|holder, _| match *holder {
-                Holder::Chunk([x, z]) => !gone.contains(&(x, z)),
-                Holder::BlockEntity([x, _, z]) => !gone.contains(&(x >> 4, z >> 4)),
-                _ => true,
-            });
+        for &column in gone.iter() {
+            self.world.block_entities.remove_column(column);
+            if let Some(r) = self.remote.as_mut() {
+                r.attachments.remove_column(column);
+            }
         }
         gone.clear();
     }
@@ -3065,8 +3105,7 @@ impl Game<'_> {
                 self.potions.effects.clear();
                 // The server sends the level, chunks and entities again.
                 if let Some(r) = self.remote.as_mut() {
-                    r.attachments
-                        .retain(|holder, _| matches!(holder, Holder::Player(_)));
+                    r.attachments.keep_players();
                 }
                 self.using = None;
                 self.end_mod_use();
@@ -4757,10 +4796,7 @@ impl Game<'_> {
                 self.drop_remote_chunks_out_of_range();
             }
             C::SetChunkCacheCenter(p) => {
-                if let Some(r) = self.remote.as_mut() {
-                    r.chunk_center = (p.x, p.z);
-                }
-                self.drop_remote_chunks_out_of_range();
+                self.move_remote_chunk_center((p.x, p.z));
             }
             C::BlockEntityData(p) => self.remote_block_entity_data(p.pos, p.kind, &p.tag),
             C::OpenSignEditor(p) => self.remote_open_sign_editor(p),

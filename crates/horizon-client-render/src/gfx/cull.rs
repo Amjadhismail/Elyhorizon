@@ -129,6 +129,7 @@ pub struct Cull {
     /// Phase 2's draws: the solid draws after phase 1's in the frame's list.
     pub phase2: wgpu::Buffer,
     phase2_capacity: u64,
+    compact: Option<CompactIndirect>,
     tests: wgpu::Buffer,
     tests_capacity: u64,
     /// This frame's tests: visible index, first phase 2 draw, phase 2 draws.
@@ -171,6 +172,7 @@ fn buffer(
 const PHASE2_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::INDIRECT
     .union(wgpu::BufferUsages::STORAGE)
     .union(wgpu::BufferUsages::COPY_DST);
+const COMPACT_USAGE: wgpu::BufferUsages = PHASE2_USAGE.union(wgpu::BufferUsages::COPY_SRC);
 const TESTS_USAGE: wgpu::BufferUsages =
     wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::COPY_DST);
 const RESULTS_USAGE: wgpu::BufferUsages =
@@ -178,10 +180,105 @@ const RESULTS_USAGE: wgpu::BufferUsages =
 const READBACK_USAGE: wgpu::BufferUsages =
     wgpu::BufferUsages::MAP_READ.union(wgpu::BufferUsages::COPY_DST);
 
+struct CompactIndirect {
+    pipeline: wgpu::ComputePipeline,
+    args: wgpu::Buffer,
+    count: wgpu::Buffer,
+    params: wgpu::Buffer,
+    binding: Option<(wgpu::Buffer, wgpu::BindGroup)>,
+}
+
+impl CompactIndirect {
+    fn new(device: &wgpu::Device) -> Self {
+        let label = "Compact section indirect draws";
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(include_str!("compact_indirect.wgsl").into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(label),
+            layout: None,
+            module: &module,
+            entry_point: Some("compact"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        Self {
+            pipeline,
+            args: buffer(device, label, WORDS, COMPACT_USAGE),
+            count: buffer(device, "Compacted draw count", 4, COMPACT_USAGE),
+            params: buffer(
+                device,
+                "Draw compaction parameters",
+                16,
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            ),
+            binding: None,
+        }
+    }
+
+    fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        uploads: &mut super::upload::Uploads,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::Buffer,
+        count: u32,
+    ) {
+        if self.binding.as_ref().is_none_or(|(old, _)| old != source) {
+            if self.args.size() < source.size() {
+                self.args = buffer(
+                    device,
+                    "Compacted section draws",
+                    source.size(),
+                    COMPACT_USAGE,
+                );
+            }
+            let entries = [source, &self.args, &self.count, &self.params]
+                .into_iter()
+                .enumerate()
+                .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                    binding: binding as u32,
+                    resource: buffer.as_entire_binding(),
+                })
+                .collect::<Vec<_>>();
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Section draw compaction"),
+                layout: &self.pipeline.get_bind_group_layout(0),
+                entries: &entries,
+            });
+            self.binding = Some((source.clone(), group));
+        }
+        uploads.buffer(
+            encoder,
+            &self.params,
+            0,
+            bytemuck::bytes_of(&[count, 0, 0, 0]),
+        );
+    }
+    fn encode(&self, encoder: &mut wgpu::CommandEncoder) -> Option<(&wgpu::Buffer, &wgpu::Buffer)> {
+        let (_, group) = self.binding.as_ref()?;
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("Compact visible phase two draws"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, group, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+        Some((&self.args, &self.count))
+    }
+}
+
 impl Cull {
     /// The device feature culling needs, where the adapter has it.
     pub fn features(adapter: &wgpu::Adapter) -> wgpu::Features {
-        adapter.features() & wgpu::Features::SHADER_EARLY_DEPTH_TEST
+        let mut wanted = wgpu::Features::SHADER_EARLY_DEPTH_TEST;
+        if adapter.get_info().backend == wgpu::Backend::Vulkan
+            && std::env::var("HORIZON_COMPACT_INDIRECT").as_deref() == Ok("1")
+        {
+            wanted |= wgpu::Features::MULTI_DRAW_INDIRECT_COUNT;
+        }
+        adapter.features() & wanted
     }
     /// Where the device can run the test, if it can: Vulkan with early
     /// depth tests, or Metal, both drawing an indirect multi-draw's entries
@@ -325,6 +422,10 @@ impl Cull {
             ),
             phase2: buffer(device, "Section draws, phase 2", WORDS, PHASE2_USAGE),
             phase2_capacity: 1,
+            compact: device
+                .features()
+                .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
+                .then(|| CompactIndirect::new(device)),
             tests: buffer(device, "Section tests", 16, TESTS_USAGE),
             tests_capacity: 1,
             test_data: Vec::new(),
@@ -436,6 +537,7 @@ impl Cull {
         phase2: &[[u32; 5]],
         origins: &wgpu::Buffer,
         globals: &wgpu::Buffer,
+        compact_page: bool,
     ) {
         let draws = phase2.len() as u64;
         if draws > self.phase2_capacity {
@@ -468,6 +570,9 @@ impl Cull {
         if draws > 0 {
             uploads.buffer(encoder, &self.phase2, 0, bytemuck::cast_slice(phase2));
         }
+        if compact_page && let Some(compact) = &mut self.compact {
+            compact.prepare(device, uploads, encoder, &self.phase2, draws as u32);
+        }
         if tests > 0 {
             uploads.buffer(
                 encoder,
@@ -489,6 +594,16 @@ impl Cull {
         {
             self.group = Some(self.make_group(device, origins, globals));
         }
+    }
+
+    pub fn compact_phase2(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Option<(&wgpu::Buffer, &wgpu::Buffer)> {
+        self.compact.as_ref()?.encode(encoder)
+    }
+    pub fn wants_compaction(&self) -> bool {
+        self.compact.is_some()
     }
 
     /// In the world pass after phase 1 (`Early`): draw the tested boxes
@@ -657,6 +772,55 @@ fn source(depth_test: DepthTest) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compaction_preserves_only_live_draws_in_source_order() {
+        let instance = crate::gfx::test_gpu::instance();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&Default::default()))
+        else {
+            return;
+        };
+        let draws: Vec<[u32; 5]> = (0..157)
+            .map(|i| [6, u32::from(i % 3 != 1), 0, i * 4, i])
+            .collect();
+        let bytes = draws.len() as u64 * WORDS;
+        let input = buffer(&device, "Uncompacted draws", bytes, PHASE2_USAGE);
+        queue.write_buffer(&input, 0, bytemuck::cast_slice(&draws));
+        let readback = buffer(&device, "Compaction result", bytes + 4, READBACK_USAGE);
+        let mut compact = CompactIndirect::new(&device);
+        let mut uploads = super::super::upload::Uploads::new(&device);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        compact.prepare(
+            &device,
+            &mut uploads,
+            &mut encoder,
+            &input,
+            draws.len() as u32,
+        );
+        let (args, count) = compact.encode(&mut encoder).unwrap();
+        encoder.copy_buffer_to_buffer(count, 0, &readback, 0, Some(4));
+        encoder.copy_buffer_to_buffer(args, 0, &readback, 4, Some(bytes));
+        uploads.finish(&encoder);
+        queue.submit([encoder.finish()]);
+        let (send, receive) = std::sync::mpsc::channel();
+        readback.map_async(wgpu::MapMode::Read, .., move |result| {
+            send.send(result).unwrap();
+        });
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        receive.recv().unwrap().unwrap();
+        let data = readback.get_mapped_range(..).unwrap();
+        let words: &[u32] = bytemuck::cast_slice(&data);
+        let actual = &words[1..1 + words[0] as usize * 5];
+        let expected: Vec<_> = draws
+            .into_iter()
+            .filter(|draw| draw[1] != 0)
+            .flatten()
+            .collect();
+        assert_eq!(actual, expected);
+    }
 
     #[test]
     fn shaders_validate() {

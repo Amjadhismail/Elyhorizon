@@ -247,6 +247,7 @@ impl Renderer {
 
     pub fn clear_lods(&mut self) {
         self.lod_pending = None;
+        self.lod_cleanup_at = None;
         // No far terrain left to fade out over.
         for (key, since) in std::mem::take(&mut self.lod_leaving) {
             if self
@@ -280,34 +281,56 @@ impl Renderer {
             .add(meshes, removed, cutout);
     }
 
+    fn release_faded_lods(&mut self, now: Instant) {
+        if self.lod_cleanup_at.is_none_or(|at| now < at) {
+            return;
+        }
+        let mut faded = Vec::new();
+        let mut previous = Vec::new();
+        let mut next = None::<Instant>;
+        let mut still_fading = |at: Instant| {
+            if at <= now {
+                return false;
+            }
+            next = Some(next.map_or(at, |n| n.min(at)));
+            true
+        };
+        for (&key, tile) in &mut self.lods {
+            if tile.dying.is_some_and(|since| !still_fading(since + FADE)) {
+                faded.push(key);
+                continue;
+            }
+            if let Some((_, Some(since))) = tile.previous.as_ref()
+                && !still_fading(*since + FADE)
+                && let Some((mesh, _)) = tile.previous.take()
+            {
+                previous.push(mesh);
+            }
+        }
+        self.lod_cleanup_at = next;
+        for key in faded {
+            self.remove_lod(key);
+        }
+        for mesh in previous {
+            self.release_mesh(mesh);
+        }
+    }
+
     /// Uploads queued tile meshes for about `budget` (at least one), then,
     /// once all are in, fades them in over the tiles they replace.
-    pub fn upload_lods(&mut self, budget: Duration) {
+    pub fn upload_lods(&mut self, budget: Duration, byte_budget: Option<u64>) {
         let start = Instant::now();
         if self.lod_pending.is_some() {
             // Far tiles fill the arenas too: large translucent pages wait for them.
             self.shrink_gate.wait(start, super::SHRINK_SETTLE);
         }
         self.release_left(start);
-        let faded: Vec<_> = self
-            .lods
-            .iter()
-            .filter(|(_, tile)| tile.dying.is_some_and(|d| start - d >= FADE))
-            .map(|(&key, _)| key)
-            .collect();
-        for key in faded {
-            self.remove_lod(key);
-        }
-        let stood_in: Vec<_> = self
-            .lods
-            .values_mut()
-            .filter_map(|tile| match tile.previous {
-                Some((_, Some(since))) if start - since >= FADE => tile.previous.take(),
-                _ => None,
-            })
-            .collect();
-        for (previous, _) in stood_in {
-            self.release_mesh(previous);
+        self.release_faded_lods(start);
+        let Some(pending) = &self.lod_pending else {
+            return;
+        };
+        if (budget.is_zero() || byte_budget == Some(0)) && !pending.meshes.is_empty() {
+            return;
         }
         // The columns near chunks take in this job, and the tiles holding the
         // job's new finer ones: a tile meshed again around them keeps its
@@ -337,6 +360,7 @@ impl Renderer {
             .filter(|column| !self.lod_cutout.contains(column))
             .copied()
             .collect();
+        let mut bytes = 0u64;
         while let Some(pending) = &mut self.lod_pending {
             // Keys meshed again keep their place; removed ones are skipped.
             let next = std::iter::from_fn(|| pending.order.pop_front())
@@ -400,11 +424,13 @@ impl Renderer {
                         })
                 };
                 let whole = start.checked_sub(FADE).unwrap_or(start);
+                let mut begins_fade = false;
                 for (&key, tile) in &mut self.lods {
                     if tile.shown.is_none() {
                         tile.shown = Some(if over_replaced(key) { start } else { whole });
                     }
                     if let Some((_, since)) = &mut tile.previous {
+                        begins_fade |= since.is_none();
                         since.get_or_insert(start);
                     }
                 }
@@ -415,13 +441,25 @@ impl Renderer {
                     {
                         tile.dying = Some(start);
                         tile.alone = alone;
+                        begins_fade = true;
                     }
+                }
+                if begins_fade && self.lod_cleanup_at.is_none() {
+                    self.lod_cleanup_at = Some(start + FADE);
                 }
                 if let Some(cutout) = pending.cutout {
                     self.set_lod_cutout(cutout);
                 }
                 return;
             };
+            let size = pending.meshes[&key].vertex_bytes();
+            if byte_budget.is_some_and(|cap| bytes + size > cap)
+                && (bytes != 0 || self.section_copy_bytes != 0)
+            {
+                pending.order.push_front(key);
+                return;
+            }
+            bytes += size;
             let mesh = pending.meshes.remove(&key).expect("pending tile");
             let [x, _, z] = key.origin();
             let size = key.size();

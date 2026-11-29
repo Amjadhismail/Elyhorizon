@@ -6,6 +6,22 @@
 #[cfg(target_os = "linux")]
 pub mod wayland;
 
+/// A new driver cache for this device. It only consumes compilation data
+/// produced during the current session.
+pub fn empty_pipeline_cache(device: &wgpu::Device) -> Option<wgpu::PipelineCache> {
+    if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+        return None;
+    }
+    // Safety: no externally supplied cache data is passed to the driver.
+    Some(unsafe {
+        device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+            label: Some("Horizon Vulkan pipeline cache"),
+            data: None,
+            fallback: true,
+        })
+    })
+}
+
 /// Opens a Vulkan device with `VK_EXT_hdr_metadata` too, when the GPU offers
 /// it, so [`set_metadata`] can tell the compositor the real peak brightness.
 /// `None` leaves opening to wgpu.

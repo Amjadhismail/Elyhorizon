@@ -6,8 +6,77 @@ use crate::lan::{
     guest::Guest,
     hub::{AttachmentSnapshot, Hub},
 };
+use horizon_client::fast_hash::FxHashMap;
 use horizon_protocol::attachment_sync::{self, Message};
 use horizon_world::attachments::{Attachments, Holder};
+
+/// Attachment state received by the client. Only block entity slots need a
+/// column index, so replacing a chunk can prune them independently.
+#[derive(Default)]
+pub(super) struct RemoteAttachments {
+    other: FxHashMap<Holder, Attachments>,
+    block_entities: FxHashMap<(i32, i32), FxHashMap<[i32; 3], Attachments>>,
+}
+
+impl RemoteAttachments {
+    pub(super) fn get_or_insert(&mut self, holder: Holder) -> &mut Attachments {
+        if let Holder::BlockEntity(pos @ [x, _, z]) = holder {
+            self.block_entities
+                .entry((x >> 4, z >> 4))
+                .or_default()
+                .entry(pos)
+                .or_default()
+        } else {
+            self.other.entry(holder).or_default()
+        }
+    }
+
+    pub(super) fn remove(&mut self, holder: &Holder) {
+        if let Holder::BlockEntity(pos @ [x, _, z]) = *holder {
+            if let std::collections::hash_map::Entry::Occupied(mut entry) =
+                self.block_entities.entry((x >> 4, z >> 4))
+            {
+                entry.get_mut().remove(&pos);
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
+            }
+        } else {
+            self.other.remove(holder);
+        }
+    }
+
+    pub(super) fn remove_column(&mut self, (x, z): (i32, i32)) {
+        self.other.remove(&Holder::Chunk([x, z]));
+        self.block_entities.remove(&(x, z));
+    }
+
+    pub(super) fn retain_block_entities(
+        &mut self,
+        column: (i32, i32),
+        mut keep: impl FnMut([i32; 3]) -> bool,
+    ) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            self.block_entities.entry(column)
+        {
+            entry.get_mut().retain(|&pos, _| keep(pos));
+            if entry.get().is_empty() {
+                entry.remove();
+            }
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.other.clear();
+        self.block_entities.clear();
+    }
+
+    pub(super) fn keep_players(&mut self) {
+        self.other
+            .retain(|holder, _| matches!(holder, Holder::Player(_)));
+        self.block_entities.clear();
+    }
+}
 
 /// The guests `holder`'s changes go to: those in the level in place who see it,
 /// and a player's own wherever they are.
@@ -137,7 +206,7 @@ impl Game<'_> {
         let Some(remote) = self.remote.as_mut() else {
             return;
         };
-        let map = remote.attachments.entry(message.holder).or_default();
+        let map = remote.attachments.get_or_insert(message.holder);
         if message.replace {
             *map = Attachments::default();
         }

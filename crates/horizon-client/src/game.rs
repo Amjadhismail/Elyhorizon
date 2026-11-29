@@ -435,6 +435,10 @@ const AUTO_UPLOAD_TIME: Duration = Duration::from_millis(1);
 const AUTO_UPLOAD_BYTES: u64 = 4 << 20;
 /// Fill the first view faster while the level loading screen covers it.
 const AUTO_UPLOAD_TIME_LOADING: Duration = Duration::from_millis(6);
+const STREAM_RESULT_TIME: Duration = Duration::from_micros(750);
+const STREAM_RESULT_TIME_LOADING: Duration = Duration::from_millis(4);
+const MAX_PENDING_MESH_BYTES: usize = 32 << 20;
+const MAX_PENDING_MESHES: usize = 256;
 
 #[derive(Clone)]
 struct Options {
@@ -15023,7 +15027,7 @@ impl Game<'_> {
         if renderer.drawn_sections <= 10 {
             return;
         }
-        if renderer.screenshot.is_some() {
+        if renderer.screenshot.is_some() || renderer.icon_readback_pending() {
             // F2's or an agent's screenshot owns the frame this time; ours
             // comes around again with the next attempt.
             return;
@@ -16326,8 +16330,30 @@ impl Game<'_> {
         self.streaming
             .extra
             .extend(waiting.into_iter().map(|chunk| (chunk, 0)));
-        let (uploads, unloaded) =
-            horizon_client::spans::time("streaming", || self.streaming.update(&mut self.world));
+        let loading_screen = self.player.is_none()
+            || self
+                .remote
+                .as_ref()
+                .is_some_and(|r| r.level_load.is_active());
+        let (uploads, unloaded) = horizon_client::spans::time("streaming", || {
+            if self.renderer.is_none() {
+                return self.streaming.update(&mut self.world);
+            }
+            let budget = if loading_screen {
+                STREAM_RESULT_TIME_LOADING
+            } else {
+                STREAM_RESULT_TIME
+            };
+            let schedule_meshes = self.pending_uploads.len() < MAX_PENDING_MESHES
+                && self
+                    .pending_uploads
+                    .iter()
+                    .map(|(_, mesh)| mesh.capacity_bytes())
+                    .sum::<usize>()
+                    < MAX_PENDING_MESH_BYTES;
+            self.streaming
+                .update_for_frame(&mut self.world, budget, schedule_meshes)
+        });
         self.streaming.extra.truncate(areas);
         self.spawn_fresh_chunks();
         // Before the unloaded chunks' block entities are written and dropped.
@@ -16365,9 +16391,9 @@ impl Game<'_> {
         if !unloaded.is_empty() {
             let gone: horizon_client::fast_hash::FxHashSet<(i32, i32)> =
                 unloaded.iter().map(|c| (c.x, c.z)).collect();
-            self.world
-                .block_entities
-                .retain(|p, _| !gone.contains(&(p.0 >> 4, p.2 >> 4)));
+            for &column in &gone {
+                self.world.block_entities.remove_column(column);
+            }
             self.world
                 .block_names
                 .retain(|p, _| !gone.contains(&(p.0 >> 4, p.2 >> 4)));
@@ -16392,14 +16418,17 @@ impl Game<'_> {
         let has = |column: (i32, i32)| self.world.chunks.contains_key(&column);
         let now = Instant::now();
         let arriving = self.view_arrival.arriving(view, now, has) || self.remote_backlog() > 0;
-        let loading_screen = self.player.is_none()
-            || self
-                .remote
-                .as_ref()
-                .is_some_and(|r| r.level_load.is_active());
         if let Some(renderer) = self.renderer.as_mut() {
             let g = &self.settings.horizon;
+            let shared_budget = !loading_screen && g.chunk_updates == 0 && g.upload_budget_kib == 0;
+            let mut lod_time = if shared_budget {
+                AUTO_UPLOAD_TIME
+            } else {
+                Duration::from_millis(2)
+            };
+            let mut lod_bytes = shared_budget.then_some(AUTO_UPLOAD_BYTES);
             if !uploads.is_empty() || !self.pending_uploads.is_empty() {
+                let near_started = shared_budget.then(Instant::now);
                 horizon_client::spans::time("upload", || {
                     // A newer mesh replaces a waiting one; unloaded columns are dropped.
                     let pending = &mut self.pending_uploads;
@@ -16449,9 +16478,7 @@ impl Game<'_> {
                         if auto && count > 0 && started.elapsed() >= auto_time {
                             break;
                         }
-                        let size = ((mesh.solid.len() + mesh.translucent.len())
-                            * std::mem::size_of::<horizon_client::mesher::TerrainVertex>())
-                            as u64;
+                        let size = mesh.vertex_bytes();
                         if (limit > 0 && count >= limit)
                             || (budget > 0 && bytes > 0 && bytes + size > budget)
                         {
@@ -16465,7 +16492,11 @@ impl Game<'_> {
                     }
                     // Free the meshes on a worker after their data is copied.
                     self.streaming.free(spent);
+                    lod_bytes = lod_bytes.map(|remaining| remaining.saturating_sub(bytes));
                 });
+                if let Some(started) = near_started {
+                    lod_time = lod_time.saturating_sub(started.elapsed());
+                }
             }
             renderer.remove_columns(unloaded.iter().map(|c| (c.x, c.z)));
             // Meshes in the works are the view's terrain while it is new, then edits'.
@@ -16516,7 +16547,7 @@ impl Game<'_> {
                 // A finished job can hold hundreds of tiles: spread them
                 // over frames rather than stall one.
                 horizon_client::spans::time("lod_upload", || {
-                    renderer.upload_lods(std::time::Duration::from_millis(2))
+                    renderer.upload_lods(lod_time, lod_bytes)
                 });
             }
         }

@@ -330,7 +330,11 @@ impl SectionMesh {
         self.bounds = None;
         self.keep = false;
     }
-    pub(crate) fn capacity_bytes(&self) -> usize {
+    pub fn vertex_bytes(&self) -> u64 {
+        ((self.solid.len() + self.translucent.len()) * std::mem::size_of::<TerrainVertex>()) as u64
+    }
+
+    pub fn capacity_bytes(&self) -> usize {
         self.solid.capacity() * std::mem::size_of::<TerrainVertex>()
             + self.translucent.capacity() * std::mem::size_of::<TerrainVertex>()
             + self.block_entities.capacity() * std::mem::size_of::<([i32; 3], u32)>()
@@ -1027,15 +1031,14 @@ fn solid_rows(pad: &Padded, solid: &[bool], rows: &mut Vec<u32>) {
         })
     }));
 }
-/// Whether the block at `(x, y, z)` (section-local) and its six neighbours
-/// are all `isSolidRender`: none of its faces can show.
+/// The blocks of this row that are solid and surrounded on all six faces.
 #[inline]
-fn hidden(rows: &[u32], x: i32, y: i32, z: i32) -> bool {
+fn hidden_row(rows: &[u32], y: i32, z: i32) -> u16 {
     let row = |y: i32, z: i32| rows[((y + B) as usize) * P + (z + B) as usize];
     let r = row(y, z);
     let around =
         r & r << 1 & r >> 1 & row(y - 1, z) & row(y + 1, z) & row(y, z - 1) & row(y, z + 1);
-    around >> (x + B) & 1 != 0
+    (around >> B) as u16
 }
 #[cfg(test)]
 mod leaf_culling_tests;
@@ -1415,13 +1418,24 @@ impl Mesher<'_> {
             [center.x, center.z, base_y],
         );
         let info = &self.tables.info;
+        // A uniform opaque cube section without metadata never needs to visit
+        // its hidden cells. Use the same face baker on the remaining cells.
+        let skip_hidden = section.blocks.bits() == 0 && {
+            let state = &info[section.get(0) as usize];
+            state.solid && !state.block_entity && state.emission == 0
+        };
         let full_faces = &self.tables.full_faces;
         let catalog = &self.render.model_catalog;
         let mut models = Vec::new();
         for y in 0..16 {
             for z in 0..16 {
-                for x in 0..16 {
-                    let id = pad.blocks[pi(x, y, z)];
+                let hidden = hidden_row(opaque, y, z);
+                let row = pi(0, y, z);
+                let mut cells = if skip_hidden { !hidden } else { u16::MAX };
+                while cells != 0 {
+                    let x = cells.trailing_zeros() as i32;
+                    cells &= cells - 1;
+                    let id = pad.blocks[row + x as usize];
                     if id == 0 {
                         continue;
                     }
@@ -1434,7 +1448,7 @@ impl Mesher<'_> {
                         out.lights
                             .push(([center.x * 16 + x, base_y + y, center.z * 16 + z], id));
                     }
-                    if hidden(opaque, x, y, z) {
+                    if hidden & (1 << x) != 0 {
                         continue;
                     }
                     if state.fluid.kind() != FluidKind::Empty {

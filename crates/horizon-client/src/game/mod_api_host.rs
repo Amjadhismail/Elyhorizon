@@ -110,7 +110,7 @@ impl Game<'_> {
             return self.attachment_map_quiet(holder);
         }
         match self.remote.as_mut() {
-            Some(remote) => Ok(remote.attachments.entry(holder).or_default()),
+            Some(remote) => Ok(remote.attachments.get_or_insert(holder)),
             None => Err(horizon_client::mod_api::AttachmentError::MissingHolder),
         }
     }

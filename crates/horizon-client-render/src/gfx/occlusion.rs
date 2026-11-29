@@ -529,6 +529,7 @@ pub struct Occlusion {
     /// The last finished search; `None` until one finishes, or after the
     /// columns were cleared.
     graph: Option<Graph>,
+    revision: u64,
     spare: Graph,
     worker: Option<Worker>,
     /// The camera section and radius of the running search.
@@ -555,6 +556,7 @@ impl Occlusion {
             edits: Vec::new(),
             dirty: true,
             graph: None,
+            revision: 0,
             spare: Graph::default(),
             worker: Worker::spawn(min_y, sections),
             running: None,
@@ -604,6 +606,7 @@ impl Occlusion {
         }
     }
     pub fn clear(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
         self.columns.map.clear();
         self.edits.clear();
         self.edits.push(Edit::Clear);
@@ -622,6 +625,9 @@ impl Occlusion {
     /// never reached) every section is.
     pub fn contains(&self, key: SectionKey) -> bool {
         self.graph.as_ref().is_none_or(|g| g.contains(key))
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
     /// Take a finished search, propagate changed sections into the graph,
     /// and start a search when sections changed or the camera moved to
@@ -642,6 +648,7 @@ impl Occlusion {
             && let Some(graph) = self.graph.take()
         {
             self.spare = graph;
+            self.revision = self.revision.wrapping_add(1);
         }
     }
     fn start(&mut self, camera: DVec3, radius: i32) {
@@ -710,6 +717,7 @@ impl Occlusion {
         }
     }
     fn land(&mut self, graph: Graph) {
+        self.revision = self.revision.wrapping_add(1);
         if let Some(old) = self.graph.replace(graph) {
             self.spare = old;
         }
@@ -728,6 +736,10 @@ impl Occlusion {
                 self.queue.push_back(i as u32);
             }
         }
+        if self.queue.is_empty() {
+            return;
+        }
+        self.revision = self.revision.wrapping_add(1);
         let columns = &self.columns;
         graph.propagate(&mut self.queue, camera, false, |_, key| columns.get(key));
     }

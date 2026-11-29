@@ -46,6 +46,8 @@ pub enum Ticking {
 #[derive(Default)]
 pub struct BlockEntities {
     map: HashMap<Pos, BlockEntity>,
+    /// Resident positions by column, including entries temporarily taken for a tick.
+    columns: FxHashMap<(i32, i32), smallvec::SmallVec<[Pos; 4]>>,
     attachments: HashMap<Pos, horizon_world::attachments::Attachments>,
     /// `Level.blockEntityTickers`: positions and the slot each was given.
     tickers: Arc<Vec<(Pos, u32)>>,
@@ -101,6 +103,19 @@ fn shows_box(entity: &BlockEntity) -> bool {
 
 fn chunk_of((x, _, z): Pos) -> (i32, i32) {
     (x >> 4, z >> 4)
+}
+
+fn forget_position(columns: &mut FxHashMap<(i32, i32), smallvec::SmallVec<[Pos; 4]>>, pos: Pos) {
+    let chunk = chunk_of(pos);
+    if let std::collections::hash_map::Entry::Occupied(mut entry) = columns.entry(chunk) {
+        let positions = entry.get_mut();
+        if let Some(i) = positions.iter().position(|p| *p == pos) {
+            positions.swap_remove(i);
+        }
+        if positions.is_empty() {
+            entry.remove();
+        }
+    }
 }
 
 /// Takes `pos` out of its chunk's mod block entity set.
@@ -318,6 +333,9 @@ impl BlockEntities {
         let new_box = shows_box(&entity);
         let old = self.map.insert(pos, entity);
         if old.is_none() {
+            if !self.out.contains(&pos) {
+                self.columns.entry(chunk_of(pos)).or_default().push(pos);
+            }
             self.add(pos);
         }
         if new_box {
@@ -340,6 +358,9 @@ impl BlockEntities {
     ) -> &mut BlockEntity {
         let absent = !self.map.contains_key(&pos);
         if absent {
+            if !self.out.contains(&pos) {
+                self.columns.entry(chunk_of(pos)).or_default().push(pos);
+            }
             self.add(pos);
         }
         let entity = self.map.entry(pos).or_insert_with(make);
@@ -353,6 +374,13 @@ impl BlockEntities {
     }
     /// `LevelChunk.removeBlockEntity`: the block entity and its slot.
     pub fn remove(&mut self, pos: &Pos) -> Option<BlockEntity> {
+        let removed = self.remove_value(pos);
+        if removed.is_some() && !self.out.contains(pos) {
+            forget_position(&mut self.columns, *pos);
+        }
+        removed
+    }
+    fn remove_value(&mut self, pos: &Pos) -> Option<BlockEntity> {
         self.attachments.remove(pos);
         self.cancel(pos);
         let removed = self.map.remove(pos);
@@ -373,16 +401,33 @@ impl BlockEntities {
     }
     /// Brings back what `take` took, in its slot.
     pub fn put(&mut self, pos: Pos, entity: BlockEntity) {
-        self.out.remove(&pos);
+        let was_out = self.out.remove(&pos);
         if matches!(entity, BlockEntity::Mod(_)) {
             self.mods.entry(chunk_of(pos)).or_default().insert(pos);
         }
         self.note_box(pos, Some(&entity));
-        if self.map.insert(pos, entity).is_none()
-            && !self.live.contains_key(&pos)
-            && !self.pending.contains_key(&pos)
-        {
-            self.add(pos);
+        if self.map.insert(pos, entity).is_none() {
+            if !was_out {
+                self.columns.entry(chunk_of(pos)).or_default().push(pos);
+            }
+            if !self.live.contains_key(&pos) && !self.pending.contains_key(&pos) {
+                self.add(pos);
+            }
+        }
+    }
+    /// Clears a column's block entities and their tickers without a world-wide scan.
+    pub fn remove_column(&mut self, column: (i32, i32)) {
+        let Some(mut positions) = self.columns.remove(&column) else {
+            return;
+        };
+        positions.retain(|pos| {
+            if self.map.contains_key(pos) {
+                self.remove_value(pos);
+            }
+            self.out.contains(pos)
+        });
+        if !positions.is_empty() {
+            self.columns.insert(column, positions);
         }
     }
     /// Removes the block entities `keep` refuses, and their slots
@@ -394,7 +439,8 @@ impl BlockEntities {
             &mut self.freed,
             &mut self.attachments,
         );
-        let (mods, boxes) = (&mut self.mods, &mut self.boxes);
+        let (mods, boxes, columns) = (&mut self.mods, &mut self.boxes, &mut self.columns);
+        let out = &self.out;
         self.map.retain(|p, e| {
             let kept = keep(p, e);
             if !kept {
@@ -402,6 +448,9 @@ impl BlockEntities {
                 *freed |= live.remove(p).is_some();
                 pending.remove(p);
                 forget_mod(mods, *p);
+                if !out.contains(p) {
+                    forget_position(columns, *p);
+                }
                 boxes.remove(p);
             }
             kept
@@ -410,6 +459,7 @@ impl BlockEntities {
     pub fn clear(&mut self) {
         self.attachments.clear();
         self.map.clear();
+        self.columns.clear();
         self.mods.clear();
         self.boxes.clear();
         self.tickers = Arc::default();
@@ -434,6 +484,8 @@ impl BlockEntities {
             let old = self.map.insert(p, e);
             if old.is_some() {
                 self.replaced.insert(p);
+            } else if !self.out.contains(&p) {
+                self.columns.entry(chunk_of(p)).or_default().push(p);
             }
             if new_is_mod {
                 self.mods.entry(chunk_of(p)).or_default().insert(p);
@@ -491,7 +543,11 @@ impl BlockEntities {
         if !std::mem::take(&mut self.freed) && self.out.is_empty() {
             return Arc::clone(&self.tickers);
         }
-        self.out.clear();
+        for pos in self.out.drain() {
+            if !self.map.contains_key(&pos) {
+                forget_position(&mut self.columns, pos);
+            }
+        }
         let (live, map) = (&mut self.live, &self.map);
         Arc::make_mut(&mut self.tickers).retain(|(p, slot)| {
             let mine = live.get(p) == Some(slot);
@@ -536,6 +592,26 @@ mod tests {
         let mut found: Vec<Pos> = b.mods_near(x, z, radius).copied().collect();
         found.sort();
         found
+    }
+    #[test]
+    fn column_unload_tracks_every_insertion_and_a_temporarily_taken_entity() {
+        let mut blocks = level();
+        let (first, second, taken, neighbor) =
+            ((-1, 5, -16), (-16, 6, -1), (-2, 7, -2), (0, 5, -16));
+        blocks.insert(first, hopper());
+        blocks.get_or_insert_with(second, hopper);
+        blocks.load_chunk(vec![(taken, hopper()), (neighbor, hopper())]);
+        let held = blocks.take(&taken).unwrap();
+        blocks.remove_column((-1, -1));
+        assert_eq!(blocks.keys().copied().collect::<Vec<_>>(), [neighbor]);
+        blocks.put(taken, held);
+        assert!(blocks.contains_key(&taken));
+        blocks.remove_column((-1, -1));
+        let tickers = blocks.tickers(|_| 1);
+        assert_eq!(
+            tickers.iter().map(|&(pos, _)| pos).collect::<Vec<_>>(),
+            [neighbor]
+        );
     }
     #[test]
     fn mod_block_entities_are_listed_by_chunk_until_they_go() {
