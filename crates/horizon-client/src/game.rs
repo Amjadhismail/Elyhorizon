@@ -2845,6 +2845,8 @@ struct Game<'a> {
     native_mod_screen: Option<String>,
     /// Meshed sections waiting for an upload budget (Horizon settings).
     pending_uploads: Vec<((i32, i32, i32), horizon_client::mesher::SectionMesh)>,
+    /// Streaming center used to order the pending uploads.
+    pending_upload_center: (i32, i32),
     /// This frame's view frustum, for culling entities and block entities.
     view_frustum: Option<horizon_client::gfx::Frustum>,
     entity_culler: Option<horizon_client::entity_culling::Culler>,
@@ -16418,6 +16420,7 @@ impl Game<'_> {
                 let mut spent: Vec<_> = pending
                     .extract_if(.., |(k, _)| fresh.contains(k) || !loaded(k))
                     .collect();
+                let retained = pending.len();
                 for upload in uploads {
                     if loaded(&upload.0) {
                         pending.push(upload);
@@ -16426,8 +16429,13 @@ impl Game<'_> {
                     }
                 }
                 let centre = self.streaming.center;
-                let far = |k: &(i32, i32, i32)| (k.0 - centre.0).pow(2) + (k.2 - centre.1).pow(2);
-                pending.sort_unstable_by_key(|(k, _)| std::cmp::Reverse(far(k)));
+                // Removing entries and popping the nearest preserve the queue's order.
+                if pending.len() > retained || self.pending_upload_center != centre {
+                    pending.sort_unstable_by_key(|((x, _, z), _)| {
+                        std::cmp::Reverse((x - centre.0).pow(2) + (z - centre.1).pow(2))
+                    });
+                    self.pending_upload_center = centre;
+                }
                 let (limit, budget) = if budgeted {
                     (
                         g.chunk_updates as usize,
@@ -18616,6 +18624,7 @@ impl<'a> Game<'a> {
             async_entity_culling_failed: false,
             pack_shadow_casters: (false, false),
             pending_uploads: Vec::new(),
+            pending_upload_center: (0, 0),
             frame_graph: Default::default(),
             extras: Default::default(),
             mods: Default::default(),
